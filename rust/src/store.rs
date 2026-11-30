@@ -15,12 +15,13 @@
 //!   retries at the next number. No lock file, no coordinator, no torn document.
 
 use crate::{
-    for_identity, newest, next_seq, order, parse_seq, plan_push, plan_restore, Kind, Key, Manifest,
-    ManifestError, PushPlan, RestorePlan, MAX_DELTA_CHAIN,
+    for_identity, is_sha256_digest, newest, next_seq, order, parse_seq, plan_push, plan_restore,
+    Key, Kind, Manifest, ManifestError, PushPlan, RestorePlan, MAX_DELTA_CHAIN,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Take, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// `sha256:<64 hex>` of a file, read in chunks.
@@ -141,28 +142,71 @@ impl FileStore {
     // -- blobs -------------------------------------------------------------
     /// Store a layer's bytes under the digest the manifest claims.
     pub fn put_blob(&self, manifest: &Manifest, source: &Path) -> Result<(), ManifestError> {
-        let actual = digest_of(source)?;
-        if actual != manifest.digest {
-            return Err(ManifestError(format!(
-                "{} hashes to {actual}, manifest says {}",
-                source.display(),
-                manifest.digest
-            )));
-        }
-        let target = self.blob_path(&manifest.digest);
-        if target.exists() {
-            return Ok(()); // content addressed: already there
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| ManifestError(format!("{}: {error}", parent.display())))?;
-        }
-        let staging = target.with_extension(format!("part-{}", std::process::id()));
-        fs::copy(source, &staging)
-            .map_err(|error| ManifestError(format!("{}: {error}", staging.display())))?;
-        fs::rename(&staging, &target)
-            .map_err(|error| ManifestError(format!("{}: {error}", target.display())))?;
+        fs::File::open(source)
+            .and_then(|file| self.put_blob_stream(&manifest.digest, file))
+            .map_err(|error| ManifestError(format!("{}: {error}", source.display())))?;
         Ok(())
+    }
+
+    /// Verify a stream as it is written, then atomically publish the blob.
+    /// Returns true for the publisher and false if the digest already exists.
+    pub fn put_blob_stream(&self, digest: &str, mut source: impl Read) -> io::Result<bool> {
+        let target = self.checked_blob_path(digest)?;
+        let directory = target.parent().expect("blob path has a parent");
+        fs::create_dir_all(directory)?;
+
+        let mut staging = tempfile::NamedTempFile::new_in(directory)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; 1 << 20];
+        loop {
+            let length = match source.read(&mut buffer) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if length == 0 {
+                break;
+            }
+            let chunk = &buffer[..length];
+            hasher.update(chunk);
+            staging.write_all(chunk)?;
+        }
+        let actual = format!("sha256:{:x}", hasher.finalize());
+        if actual != digest {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("stream hashes to {actual}, expected {digest}"),
+            ));
+        }
+        staging.as_file().sync_all()?;
+        match staging.persist_noclobber(target) {
+            Ok(_) => Ok(true),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.error),
+        }
+    }
+
+    /// Open a half-open byte range within a published blob. Callers resuming
+    /// a transfer should verify the digest of the complete reassembled stream.
+    pub fn open_blob_range(&self, digest: &str, range: Range<u64>) -> io::Result<Take<fs::File>> {
+        let mut file = fs::File::open(self.checked_blob_path(digest)?)?;
+        if range.start > range.end || range.end > file.metadata()?.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "range is outside the blob",
+            ));
+        }
+        file.seek(SeekFrom::Start(range.start))?;
+        Ok(file.take(range.end - range.start))
+    }
+
+    fn checked_blob_path(&self, digest: &str) -> io::Result<PathBuf> {
+        if !is_sha256_digest(digest) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid SHA-256 digest",
+            ));
+        }
+        Ok(self.blob_path(digest))
     }
 
     /// Copy a layer's bytes out, verifying the digest on the way.
