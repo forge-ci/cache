@@ -16,6 +16,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub mod layer;
 pub mod registry;
 pub mod retention;
 pub mod store;
@@ -23,6 +24,15 @@ pub mod store;
 /// Publish a delta while the chain is this short; past it, cut a new base.
 pub const MAX_DELTA_CHAIN: usize = 5;
 pub const SEQ_DIGITS: usize = 6;
+
+fn is_sha256_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestError(pub String);
@@ -253,12 +263,7 @@ impl Manifest {
             _ => {}
         }
         let digest = &self.digest;
-        let hex_ok = digest.len() == "sha256:".len() + 64
-            && digest.starts_with("sha256:")
-            && digest["sha256:".len()..]
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase());
-        if !hex_ok {
+        if !is_sha256_digest(digest) {
             return Err(ManifestError(format!(
                 "digest must be sha256:<64 hex>, got {digest:?}"
             )));
