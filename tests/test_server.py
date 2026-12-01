@@ -117,6 +117,30 @@ class LifecycleTest(ServerTest):
         self.assertEqual(status, 200)
         self.assertEqual(blob, PAYLOAD)
 
+    def test_layer_blob_ranges_use_the_encoded_representation(self):
+        digest = "a" * 64
+        blob = self.state.store_root / "layers" / "blobs" / "sha256" / digest
+        blob.parent.mkdir(parents=True)
+        blob.write_bytes(PAYLOAD)
+        path = f"/layer-blobs/sha256:{digest}"
+        self.assertEqual(self.call("GET", path), (200, PAYLOAD))
+
+        request = urllib.request.Request(self.base + path, headers={"Range": "bytes=17-"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(response.status, 206)
+            self.assertEqual(
+                response.headers["Content-Range"], f"bytes 17-{len(PAYLOAD) - 1}/{len(PAYLOAD)}"
+            )
+            self.assertEqual(response.read(), PAYLOAD[17:])
+
+        request = urllib.request.Request(
+            self.base + path, headers={"Range": f"bytes={len(PAYLOAD)}-"}
+        )
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        self.assertEqual(caught.exception.code, 416)
+        caught.exception.close()
+
     def test_a_second_publish_in_the_same_identity_is_a_delta(self):
         self.publish(self.session["id"])
         status, published = self.publish(self.session["id"], b"changed" * 10)

@@ -1,5 +1,7 @@
 //! Content-addressed EROFS image descriptors compatible with soldrixfs seal.
 
+use crate::cache_retention::CacheScope;
+use crate::transport::TransportBlob;
 use crate::{is_sha256_digest, ManifestError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,10 +28,15 @@ pub struct LayerManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parent_chain: Vec<String>,
     pub schema: String,
+    /// Absent for shared layers and original soldrix seal manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<CacheScope>,
     /// Size of the padded, uncompressed EROFS image.
     pub size: u64,
     pub source: String,
     pub tools: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<TransportBlob>,
 }
 
 impl LayerManifest {
@@ -61,13 +68,16 @@ impl LayerManifest {
         for digest in self
             .lower_chain()
             .chain([&self.source, &self.inputs_digest])
+            .chain(self.transport.iter().map(|blob| &blob.digest))
         {
             if !is_sha256_digest(digest) {
                 return Err(ManifestError(format!("invalid layer digest {digest:?}")));
             }
         }
 
-        let json = serde_json::to_string(self)?;
+        let mut value = serde_json::to_value(self)?;
+        value.sort_all_objects();
+        let json = serde_json::to_string(&value)?;
         let mut ascii = String::with_capacity(json.len());
         for character in json.chars() {
             if character < '\u{7f}' {
