@@ -92,6 +92,23 @@ The CLI and the service are two front doors onto one store, and
 restored (byte-identical) by the service, a chain published by the service is
 listed and planned by the CLI, and both agree on what an identity miss is.
 
+## EROFS layer transport
+
+Rust publishers use `LayerStore::publish` with an ordered set of soldrix
+manifests and readers for the source images. The store verifies each padded
+image and saves independently compressed zstd frames with a seek table. The
+manifest's image digest remains the identity. Its `transport` descriptor names
+the compressed digest and byte length served by `cache_server.py`.
+
+Nodes call `LayerPull::ensure_http` with a manifest and the cache server URL.
+Retrying resumes the compressed download with an HTTP range. The client
+verifies both digests, syncs the uncompressed image, and publishes it atomically.
+
+`LayerStore::get` and `LayerStore::lease` look up sets by exact scope and
+digest. Pass no scope for a shared set. Hold a lease while using a set.
+`LayerStore::sweep` applies the bosn retention planner and reports budgets
+that remain exceeded. A blob survives as long as a retained set references it.
+
 ## Sweeping (retention, scheduled)
 
 A store that only appends grows forever, so the sweep is a first-class operation

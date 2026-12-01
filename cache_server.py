@@ -60,6 +60,7 @@ ROUTES = {
     "close": re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/close$"),
     "replay": re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/replay$"),
     "blob": re.compile(r"^/blobs/(?P<digest>sha256:[0-9a-f]{64})$"),
+    "layer_blob": re.compile(r"^/layer-blobs/(?P<digest>sha256:[0-9a-f]{64})$"),
     "sweep": re.compile(r"^/sweep$"),
     "health": re.compile(r"^/health$"),
 }
@@ -338,6 +339,32 @@ class Handler(BaseHTTPRequestHandler):
         if not path.exists():
             raise FileNotFoundError(f"blob {digest} is not in the store")
         self._send(200, body=path.read_bytes(), content_type="application/octet-stream")
+
+    def get_layer_blob(self, match: re.Match, _query: dict) -> None:
+        path = self.state.store_root / "layers" / "blobs" / "sha256" / match["digest"][7:]
+        with path.open("rb") as blob:
+            size = os.fstat(blob.fileno()).st_size
+            start = 0
+            byte_range = self.headers.get("Range")
+            if byte_range is not None:
+                requested = re.fullmatch(r"bytes=([0-9]{1,20})-", byte_range)
+                if requested is None or (start := int(requested[1])) >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            self.send_response(206 if byte_range is not None else 200)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(size - start))
+            if byte_range is not None:
+                self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
+            self.end_headers()
+            try:
+                self.connection.sendfile(blob, offset=start)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
 
     def post_close(self, match: re.Match, _query: dict) -> None:
         session_id = match["id"]

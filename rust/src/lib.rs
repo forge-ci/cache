@@ -16,10 +16,13 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub mod cache_retention;
 pub mod layer;
+pub mod layer_store;
 pub mod registry;
 pub mod retention;
 pub mod store;
+pub mod transport;
 
 /// Publish a delta while the chain is this short; past it, cut a new base.
 pub const MAX_DELTA_CHAIN: usize = 5;
