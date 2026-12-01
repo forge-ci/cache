@@ -6,8 +6,9 @@ use crate::store::{digest_of, FileStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, Write};
+use std::io::{self, BufRead, BufWriter, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
 const FRAME_SIZE: usize = 2 << 20;
 
@@ -110,15 +111,27 @@ impl LayerPull {
         if partial.metadata()?.len() > blob.size {
             partial.set_len(0)?;
         }
-        download_verified(&mut partial, blob, open)?;
-        partial.rewind()?;
+        // Decode as bytes arrive, then publish only after both digests match.
         let mut staging = tempfile::NamedTempFile::new_in(&self.root)?;
-        let result = decode_verified(
-            &mut partial,
-            staging.as_file_mut(),
-            image_size,
-            image_digest,
-        );
+        let result = std::thread::scope(|scope| -> io::Result<_> {
+            let (data, chunks) = mpsc::sync_channel(2);
+            let (recycle, buffers) = mpsc::channel();
+            let output = staging.as_file_mut();
+            let decoder = scope.spawn(move || {
+                let source = DownloadChunks {
+                    chunks,
+                    recycle,
+                    current: Cursor::new(Vec::new()),
+                };
+                decode_verified(source, output, image_size, image_digest)
+            });
+            let downloaded = download_verified(&mut partial, blob, open, data, buffers);
+            let decoded = decoder
+                .join()
+                .map_err(|_| io::Error::other("layer decoder panicked"))?;
+            downloaded?;
+            Ok(decoded)
+        })?;
         if result
             .as_ref()
             .is_err_and(|error| error.kind() == io::ErrorKind::InvalidData)
@@ -192,38 +205,43 @@ fn download_verified<R: Read>(
     partial: &mut File,
     blob: &TransportBlob,
     open: impl FnOnce(u64) -> io::Result<R>,
+    chunks: SyncSender<Vec<u8>>,
+    recycled: Receiver<Vec<u8>>,
 ) -> io::Result<()> {
     let offset = partial.metadata()?.len();
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0; 1 << 20];
     let mut prefix = (&mut *partial).take(offset);
     while prefix.limit() != 0 {
-        let length = prefix.read(&mut buffer)?;
-        if length == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "short partial file",
-            ));
-        }
-        hasher.update(&buffer[..length]);
+        let mut buffer = recycled.try_recv().unwrap_or_default();
+        buffer.resize(prefix.limit().min(1 << 20) as usize, 0);
+        prefix.read_exact(&mut buffer)?;
+        hasher.update(&buffer);
+        let _ = chunks.send(buffer);
     }
     if offset < blob.size {
         let mut source = open(offset)?;
         let mut remaining = blob.size - offset;
         while remaining != 0 {
-            let limit = remaining.min(buffer.len() as u64) as usize;
-            let length = source.read(&mut buffer[..limit])?;
-            if length == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "short layer download",
-                ));
+            let mut buffer = recycled.try_recv().unwrap_or_default();
+            buffer.resize(remaining.min(1 << 20) as usize, 0);
+            let mut filled = 0;
+            while filled < buffer.len() {
+                let length = source.read(&mut buffer[filled..])?;
+                if length == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short layer download",
+                    ));
+                }
+                partial.write_all(&buffer[filled..filled + length])?;
+                filled += length;
             }
-            partial.write_all(&buffer[..length])?;
-            hasher.update(&buffer[..length]);
-            remaining -= length as u64;
+            hasher.update(&buffer);
+            remaining -= filled as u64;
+            // Keep the download resumable and verify it even if decoding stopped.
+            let _ = chunks.send(buffer);
         }
-        if source.read(&mut buffer[..1])? != 0 {
+        if source.read(&mut [0])? != 0 {
             partial.set_len(0)?;
             return Err(invalid("oversized layer download"));
         }
@@ -235,13 +253,47 @@ fn download_verified<R: Read>(
     Ok(())
 }
 
+/// Feeds the zstd decoder without copying the verified-download buffers.
+struct DownloadChunks {
+    chunks: Receiver<Vec<u8>>,
+    recycle: Sender<Vec<u8>>,
+    current: Cursor<Vec<u8>>,
+}
+
+impl Read for DownloadChunks {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.fill_buf()?
+            .read(output)
+            .inspect(|length| self.consume(*length))
+    }
+}
+
+impl BufRead for DownloadChunks {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.current.position() as usize == self.current.get_ref().len() {
+            let previous = std::mem::take(&mut self.current).into_inner();
+            if !previous.is_empty() {
+                let _ = self.recycle.send(previous);
+            }
+            if let Ok(next) = self.chunks.recv() {
+                self.current = Cursor::new(next);
+            }
+        }
+        self.current.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.current.consume(amount);
+    }
+}
+
 fn decode_verified(
-    source: &mut File,
+    source: impl BufRead,
     output: &mut File,
     expected_size: u64,
     expected_digest: &str,
 ) -> io::Result<()> {
-    let mut decoder = zstd::stream::read::Decoder::new(source)?;
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(source)?;
     decoder.window_log_max(23)?;
     let mut output = BufWriter::with_capacity(1 << 20, output);
     let mut hasher = Sha256::new();
