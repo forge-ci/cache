@@ -98,6 +98,28 @@ fn pull_resumes_and_rejects_wrong_image() {
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(!cache.path().join(&wrong[7..]).exists());
+
+    // A valid decoded image must still be rejected if its transport digest differs.
+    let fresh = tempfile::tempdir().unwrap();
+    let bad_transport = TransportBlob {
+        digest: wrong,
+        size: blob.size,
+    };
+    let pull = LayerPull::new(fresh.path());
+    let error = pull
+        .ensure(&digest, image.len() as u64, &bad_transport, |_| {
+            Ok(Cursor::new(&encoded))
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "compressed layer digest mismatch");
+    assert!(!fresh.path().join(&digest[7..]).exists());
+    let error = pull
+        .ensure(&digest, image.len() as u64, &bad_transport, |offset| {
+            assert_eq!(offset, 0);
+            Ok(Cursor::new(&encoded))
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "compressed layer digest mismatch");
 }
 
 #[test]
