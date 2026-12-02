@@ -34,6 +34,37 @@ fn compressed_transport_verifies_image_digest() {
 }
 
 #[test]
+fn pull_retries_an_interrupted_read() {
+    use std::io::Read;
+
+    struct InterruptedOnce<R>(R, bool);
+
+    impl<R: Read> Read for InterruptedOnce<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if !std::mem::replace(&mut self.1, true) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.0.read(buffer)
+        }
+    }
+
+    let image = vec![5; 2 << 20];
+    let digest = format!("sha256:{:x}", Sha256::digest(&image));
+    let encoded = zstd::encode_all(&image[..], 1).unwrap();
+    let blob = TransportBlob {
+        digest: format!("sha256:{:x}", Sha256::digest(&encoded)),
+        size: encoded.len() as u64,
+    };
+    let cache = tempfile::tempdir().unwrap();
+    let path = LayerPull::new(cache.path())
+        .ensure(&digest, image.len() as u64, &blob, |_| {
+            Ok(InterruptedOnce(Cursor::new(&encoded), false))
+        })
+        .unwrap();
+    assert_eq!(digest_of(&path).unwrap(), digest);
+}
+
+#[test]
 fn pull_resumes_and_rejects_wrong_image() {
     let image = vec![5; 2 << 20];
     let digest = format!("sha256:{:x}", Sha256::digest(&image));

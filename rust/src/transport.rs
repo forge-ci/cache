@@ -224,20 +224,9 @@ fn download_verified<R: Read>(
         while remaining != 0 {
             let mut buffer = recycled.try_recv().unwrap_or_default();
             buffer.resize(remaining.min(1 << 20) as usize, 0);
-            let mut filled = 0;
-            while filled < buffer.len() {
-                let length = source.read(&mut buffer[filled..])?;
-                if length == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "short layer download",
-                    ));
-                }
-                partial.write_all(&buffer[filled..filled + length])?;
-                filled += length;
-            }
+            append_download_chunk(&mut source, partial, &mut buffer)?;
             hasher.update(&buffer);
-            remaining -= filled as u64;
+            remaining -= buffer.len() as u64;
             // Keep the download resumable and verify it even if decoding stopped.
             let _ = chunks.send(buffer);
         }
@@ -251,6 +240,33 @@ fn download_verified<R: Read>(
         return Err(invalid("compressed layer digest mismatch"));
     }
     Ok(())
+}
+
+fn append_download_chunk(
+    source: &mut impl Read,
+    partial: &mut File,
+    buffer: &mut [u8],
+) -> io::Result<()> {
+    let mut filled = 0;
+    let result = loop {
+        if filled == buffer.len() {
+            break Ok(());
+        }
+        match source.read(&mut buffer[filled..]) {
+            Ok(0) => {
+                break Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short layer download",
+                ));
+            }
+            Ok(length) => filled += length,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => break Err(error),
+        }
+    };
+    // Batch short HTTP reads while keeping every received byte for range resume.
+    partial.write_all(&buffer[..filled])?;
+    result
 }
 
 /// Feeds the zstd decoder without copying the verified-download buffers.
