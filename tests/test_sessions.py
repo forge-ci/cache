@@ -52,22 +52,30 @@ class SessionTest(unittest.TestCase):
 
     def test_status_is_derived_from_events_not_stored(self):
         session = self.log.open(KEY, IDENTITY)
-        self.assertEqual(self.log.get(session.id).status, OPEN)
+        loaded = self.log.get(session.id)
+        assert loaded is not None
+        self.assertEqual(loaded.status, OPEN)
         self.log.seal(session.id)
-        self.assertEqual(self.log.get(session.id).status, CLOSED)
+        sealed = self.log.get(session.id)
+        assert sealed is not None
+        self.assertEqual(sealed.status, CLOSED)
 
     def test_sealing_twice_appends_and_stays_closed(self):
         session = self.log.open(KEY, IDENTITY)
         self.log.seal(session.id)
         self.log.seal(session.id)
         self.assertEqual([e["op"] for e in self.log.events(session.id)], ["close", "close"])
-        self.assertEqual(self.log.get(session.id).status, CLOSED)
+        sealed = self.log.get(session.id)
+        assert sealed is not None
+        self.assertEqual(sealed.status, CLOSED)
 
     def test_a_failed_session_reports_failed(self):
         session = self.log.open(KEY, IDENTITY)
         self.log.seal(session.id, outcome=FAILED, detail="build failed")
-        self.assertEqual(self.log.get(session.id).status, FAILED)
-        self.assertTrue(self.log.get(session.id).closed)
+        failed = self.log.get(session.id)
+        assert failed is not None
+        self.assertEqual(failed.status, FAILED)
+        self.assertTrue(failed.closed)
 
     def test_the_session_row_never_changes(self):
         session = self.log.open(KEY, IDENTITY, ref="refs/heads/master")
@@ -75,6 +83,7 @@ class SessionTest(unittest.TestCase):
         self.log.append(session.id, RESTORE, detail="miss:x")
         self.log.seal(session.id)
         after = self.log.get(session.id)
+        assert before is not None and after is not None
         for field in ("id", "identity", "ref", "started_at", "run_id", "job"):
             self.assertEqual(getattr(before, field), getattr(after, field), field)
         self.assertEqual(before.key, after.key)

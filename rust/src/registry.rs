@@ -62,7 +62,13 @@ pub fn repository_name(key: &Key, namespace: &str) -> String {
     let slug: String = format!("{}-{}-{}", key.repo, key.family, key.platform)
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     let slug = slug.trim_matches('-').to_string();
     if namespace.is_empty() {
@@ -83,7 +89,10 @@ fn status_error(context: &str, error: ureq::Error) -> ManifestError {
     match error {
         ureq::Error::Status(code, response) => {
             let body = response.into_string().unwrap_or_default();
-            ManifestError(format!("{context}: {code} {}", body.chars().take(300).collect::<String>()))
+            ManifestError(format!(
+                "{context}: {code} {}",
+                body.chars().take(300).collect::<String>()
+            ))
         }
         other => ManifestError(format!("{context}: {other}")),
     }
@@ -92,7 +101,11 @@ fn status_error(context: &str, error: ureq::Error) -> ManifestError {
 impl OciStore {
     pub fn new(registry: Registry, key: Key) -> Self {
         let repository = repository_name(&key, &registry.namespace);
-        OciStore { registry, key, repository }
+        OciStore {
+            registry,
+            key,
+            repository,
+        }
     }
 
     fn auth_header(&self) -> Option<String> {
@@ -120,9 +133,12 @@ impl OciStore {
 
     /// Every entry for the key, oldest first.
     pub fn entries(&self) -> Result<Vec<Manifest>, ManifestError> {
-        let listing = match self.get(&format!("/v2/{}/tags/list", self.repository), "application/json") {
+        let listing = match self.get(
+            &format!("/v2/{}/tags/list", self.repository),
+            "application/json",
+        ) {
             Ok(body) => body,
-            Err(_) => return Ok(Vec::new()),   // no repository yet is an empty store
+            Err(_) => return Ok(Vec::new()), // no repository yet is an empty store
         };
         let document: serde_json::Value = serde_json::from_str(&listing)?;
         let mut found: Vec<Manifest> = Vec::new();
@@ -166,7 +182,11 @@ impl OciStore {
         // as a full layer with a parent, and the entry would silently vanish.
         let parent = {
             let value = annotation("org.forge-ci.cache.parent");
-            if value.is_empty() { None } else { Some(value) }
+            if value.is_empty() {
+                None
+            } else {
+                Some(value)
+            }
         };
         Manifest::from_value(
             self.key.clone(),
@@ -226,7 +246,11 @@ impl OciStore {
             },
         });
         let tag = manifest.key.tag(manifest.seq)?;
-        let url = format!("{}/v2/{}/manifests/{tag}", self.registry.base(), self.repository);
+        let url = format!(
+            "{}/v2/{}/manifests/{tag}",
+            self.registry.base(),
+            self.repository
+        );
         let mut request = ureq::put(&url).set("Content-Type", OCI_MANIFEST_TYPE);
         if let Some(auth) = self.auth_header() {
             request = request.set("Authorization", &auth);
@@ -238,7 +262,11 @@ impl OciStore {
     }
 
     fn upload(&self, digest: &str, data: &[u8]) -> Result<(), ManifestError> {
-        let url = format!("{}/v2/{}/blobs/uploads/", self.registry.base(), self.repository);
+        let url = format!(
+            "{}/v2/{}/blobs/uploads/",
+            self.registry.base(),
+            self.repository
+        );
         let mut request = ureq::post(&url);
         if let Some(auth) = self.auth_header() {
             request = request.set("Authorization", &auth);
@@ -246,9 +274,9 @@ impl OciStore {
         let response = request
             .send_bytes(&[])
             .map_err(|error| status_error("upload POST", error))?;
-        let location = response
-            .header("Location")
-            .ok_or_else(|| ManifestError("registry did not return an upload location".to_string()))?;
+        let location = response.header("Location").ok_or_else(|| {
+            ManifestError("registry did not return an upload location".to_string())
+        })?;
         let separator = if location.contains('?') { '&' } else { '?' };
         let mut target = format!("{location}{separator}digest={digest}");
         if target.starts_with('/') {
@@ -292,7 +320,10 @@ impl OciStore {
             .map_err(|error| ManifestError(format!("{}: {error}", destination.display())))?;
         if crate::store::digest_of(destination)? != manifest.digest {
             let _ = fs::remove_file(destination);
-            return Err(ManifestError(format!("blob {} arrived corrupt", manifest.digest)));
+            return Err(ManifestError(format!(
+                "blob {} arrived corrupt",
+                manifest.digest
+            )));
         }
         Ok(())
     }

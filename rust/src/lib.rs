@@ -152,9 +152,7 @@ pub fn parse_seq(name: &str) -> Result<u32, ManifestError> {
         .strip_prefix('s')
         .ok_or_else(|| ManifestError(format!("{name:?} is not a cache entry name")))?;
     if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
-        return Err(ManifestError(format!(
-            "{name:?} is not a cache entry name"
-        )));
+        return Err(ManifestError(format!("{name:?} is not a cache entry name")));
     }
     digits
         .parse::<u32>()
@@ -427,9 +425,7 @@ pub fn plan_restore(
     }
     if let Some(pinned) = pinned_digest {
         let Some(target) = compatible.iter().find(|m| m.digest == pinned) else {
-            return miss(format!(
-                "no entry with digest {pinned} for this identity"
-            ));
+            return miss(format!("no entry with digest {pinned} for this identity"));
         };
         let chain = chain_of(&compatible, target);
         if chain.is_empty() {

@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Optional client-side accelerator delegating to prooft --push (GATE-014).
+
+Plain `git push` and GitHub Web UI edits are always supported; running `./push`
+attests lint gates locally so CI can skip the `lint` job. Tests always run in CI.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+PROOFT = "git+https://github.com/forge-ci/prooft@a129070b29dfc05fddd4efe39fb151e584c03451"
+
+os.execvp("uvx", ["uvx", "--from", PROOFT, "prooft", "--push", *sys.argv[1:]])

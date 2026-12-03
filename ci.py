@@ -6,25 +6,26 @@
 """The repo's gate: `./ci.py` runs everything, `./ci.py <gate>` runs one lane.
 
 Lanes:
-    test    the manifest/chain/store/server suites (no network, no btrfs needed)
-    lint    ruff on the package, the CLI and the server
-    rust    the Rust crate plus the shared conformance corpus
-    all     every lane (the default)
+    test       the manifest/chain/store/server suites (no network, no btrfs needed)
+    lint       ruff check (with I), ruff format --check, and basedpyright (GATE-020)
+    rust-lint  rustfmt + clippy via soldr lint (fallback to cargo when soldr is absent)
+    rust       the Rust crate plus the shared conformance corpus
+    all        every lane (the default)
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+PYTHON_TARGETS = ["cachelib", "cachectl.py", "cache_server.py", "ci.py", "tests"]
 
 
-def run(
-    command: list[str], env: dict[str, str] | None = None, cwd: Path | None = None
-) -> int:
+def run(command: list[str], env: dict[str, str] | None = None, cwd: Path | None = None) -> int:
     print(f"+ {' '.join(command)}", flush=True)
     return subprocess.run(
         command,
@@ -39,26 +40,31 @@ def gate_test() -> int:
 
 
 def gate_lint() -> int:
-    ruff = subprocess.run(
-        ["uv", "run", "--no-project", "ruff", "--version"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if ruff.returncode != 0:
-        print("ruff unavailable; skipping lint", file=sys.stderr)
-        return 0
     code = run(
         [
             "uv",
             "run",
             "--no-project",
+            "--with",
+            "ruff",
             "ruff",
             "check",
-            "cachelib",
-            "cachectl.py",
-            "cache_server.py",
-            "tests",
+            *PYTHON_TARGETS,
+        ]
+    )
+    if code != 0:
+        return code
+    code = run(
+        [
+            "uv",
+            "run",
+            "--no-project",
+            "--with",
+            "ruff",
+            "ruff",
+            "format",
+            "--check",
+            *PYTHON_TARGETS,
         ]
     )
     if code != 0:
@@ -68,15 +74,43 @@ def gate_lint() -> int:
             "uv",
             "run",
             "--no-project",
-            "ruff",
-            "format",
-            "--check",
-            "cachelib",
-            "cachectl.py",
-            "cache_server.py",
-            "tests",
+            "--with",
+            "basedpyright",
+            "basedpyright",
         ]
     )
+
+
+def gate_rust_lint() -> int:
+    """Rust formatting and Clippy lint via `soldr lint` (fallback to cargo)."""
+    manifest = ROOT / "rust" / "Cargo.toml"
+    if not manifest.exists():
+        print("no rust/ crate; skipping", file=sys.stderr)
+        return 0
+    if shutil.which("soldr"):
+        return run(["soldr", "lint", "rust", "--check"], cwd=ROOT / "rust")
+    if shutil.which("cargo"):
+        code = run(
+            ["cargo", "fmt", "--manifest-path", str(manifest), "--check"],
+            cwd=ROOT / "rust",
+        )
+        if code != 0:
+            return code
+        return run(
+            [
+                "cargo",
+                "clippy",
+                "--manifest-path",
+                str(manifest),
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            cwd=ROOT / "rust",
+        )
+    print("no soldr or cargo available; skipping rust-lint", file=sys.stderr)
+    return 0
 
 
 def gate_rust() -> int:
@@ -90,22 +124,18 @@ def gate_rust() -> int:
         print("no rust/ crate; skipping", file=sys.stderr)
         return 0
     for driver in (["soldr", "cargo"], ["cargo"]):
-        if (
-            subprocess.run(
-                ["sh", "-c", f"command -v {driver[0]}"],
-                capture_output=True,
-                check=False,
-            ).returncode
-            == 0
-        ):
-            return run(
-                [*driver, "test", "--manifest-path", str(manifest)], cwd=ROOT / "rust"
-            )
+        if shutil.which(driver[0]):
+            return run([*driver, "test", "--manifest-path", str(manifest)], cwd=ROOT / "rust")
     print("no cargo available; skipping the rust lane", file=sys.stderr)
     return 0
 
 
-GATES = {"test": gate_test, "lint": gate_lint, "rust": gate_rust}
+GATES = {
+    "test": gate_test,
+    "lint": gate_lint,
+    "rust-lint": gate_rust_lint,
+    "rust": gate_rust,
+}
 
 
 def main(argv: list[str]) -> int:

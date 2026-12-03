@@ -3,7 +3,7 @@
 use cachelib::store::{digest_of, now, FileStore};
 use cachelib::{Key, Kind};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn tempdir(name: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("cachelib-store-{}-{}", std::process::id(), name));
@@ -16,7 +16,7 @@ fn key() -> Key {
     Key::new("obs-rust/obs-studio", "app", "linux-x64").unwrap()
 }
 
-fn layer(dir: &PathBuf, name: &str, bytes: &[u8]) -> PathBuf {
+fn layer(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);
     fs::write(&path, bytes).unwrap();
     path
@@ -46,7 +46,9 @@ fn a_published_layer_reads_back_byte_for_byte() {
 fn a_second_publish_in_the_same_identity_is_a_delta() {
     let root = tempdir("delta");
     let store = FileStore::open(root.join("store"));
-    store.publish(&key(), "id-a", &layer(&root, "a.bin", b"one")).unwrap();
+    store
+        .publish(&key(), "id-a", &layer(&root, "a.bin", b"one"))
+        .unwrap();
     let second = store
         .publish(&key(), "id-a", &layer(&root, "b.bin", b"two"))
         .unwrap();
@@ -60,13 +62,19 @@ fn a_second_publish_in_the_same_identity_is_a_delta() {
 fn a_different_identity_starts_its_own_full_base() {
     let root = tempdir("identity");
     let store = FileStore::open(root.join("store"));
-    store.publish(&key(), "id-a", &layer(&root, "a.bin", b"one")).unwrap();
+    store
+        .publish(&key(), "id-a", &layer(&root, "a.bin", b"one"))
+        .unwrap();
     let other = store
         .publish(&key(), "id-b", &layer(&root, "b.bin", b"two"))
         .unwrap();
     assert_eq!(other.kind, Kind::Full);
     assert_eq!(other.seq, 2);
-    assert!(store.restore_plan(&key(), "id-c").unwrap().layers.is_empty());
+    assert!(store
+        .restore_plan(&key(), "id-c")
+        .unwrap()
+        .layers
+        .is_empty());
 }
 
 #[test]
@@ -94,14 +102,19 @@ fn a_corrupt_blob_is_deleted_rather_than_returned() {
 
     let destination = root.join("out.bin");
     assert!(store.get_blob(&manifest, &destination).is_err());
-    assert!(!destination.exists(), "a corrupt blob must not be left behind");
+    assert!(
+        !destination.exists(),
+        "a corrupt blob must not be left behind"
+    );
 }
 
 #[test]
 fn two_publishers_cannot_share_a_sequence_number() {
     let root = tempdir("clash");
     let store = FileStore::open(root.join("store"));
-    let first = store.publish(&key(), "id-a", &layer(&root, "a.bin", b"one")).unwrap();
+    let first = store
+        .publish(&key(), "id-a", &layer(&root, "a.bin", b"one"))
+        .unwrap();
     let mut clashing = first.clone();
     clashing.digest = format!("sha256:{}", "c".repeat(64));
     // Same entry name, different content: refused rather than overwritten.

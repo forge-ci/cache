@@ -12,7 +12,8 @@ use std::path::PathBuf;
 
 fn endpoint() -> Option<(String, String)> {
     let host = std::env::var("CACHECTL_TEST_REGISTRY").ok()?;
-    let scheme = std::env::var("CACHECTL_TEST_REGISTRY_SCHEME").unwrap_or_else(|_| "http".to_string());
+    let scheme =
+        std::env::var("CACHECTL_TEST_REGISTRY_SCHEME").unwrap_or_else(|_| "http".to_string());
     Some((host, scheme))
 }
 
@@ -32,7 +33,10 @@ fn tempdir(name: &str) -> PathBuf {
 fn store(host: &str, scheme: &str, platform: &str) -> OciStore {
     let mut registry = Registry::new(host, "");
     registry.scheme = scheme.to_string();
-    OciStore::new(registry, Key::new("obs-rust/obs-studio", "app", platform).unwrap())
+    OciStore::new(
+        registry,
+        Key::new("obs-rust/obs-studio", "app", platform).unwrap(),
+    )
 }
 
 #[test]
@@ -49,7 +53,9 @@ fn a_layer_round_trips_through_the_registry() {
     let payload = root.join("layer.bin");
     fs::write(&payload, b"rust-registry-layer").unwrap();
 
-    let published = store.publish("fc-1-linux-x64-debug-1.98.1", &payload, 5).unwrap();
+    let published = store
+        .publish("fc-1-linux-x64-debug-1.98.1", &payload, 5)
+        .unwrap();
     assert_eq!(published.seq, 1);
     assert_eq!(published.kind, Kind::Full);
 
@@ -84,9 +90,15 @@ fn a_second_publish_is_a_delta_of_the_first() {
     assert_eq!(b.parent.as_deref(), Some(a.digest.as_str()));
 
     let entries = store.entries().unwrap();
-    assert_eq!(entries.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(
+        entries.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
     let plan = cachelib::plan_restore(&entries, "id-a", None);
-    assert_eq!(plan.layers.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(
+        plan.layers.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
 }
 
 #[test]
@@ -98,7 +110,10 @@ fn an_empty_repository_reads_as_an_empty_store() {
     let platform = format!("macos-arm64-{}", std::process::id());
     let store = store(&host, &scheme, &platform);
     let entries = store.entries().unwrap();
-    assert!(entries.is_empty(), "an unseen repository is an empty store, not an error");
+    assert!(
+        entries.is_empty(),
+        "an unseen repository is an empty store, not an error"
+    );
     // And the first publish there is a full base.
     let plan = cachelib::plan_push(&entries, &store.key().clone(), "id-a", 5).unwrap();
     assert!(plan.is_full());

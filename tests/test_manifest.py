@@ -117,7 +117,9 @@ class ValidationTest(unittest.TestCase):
 class IndexTest(unittest.TestCase):
     def test_newest_is_the_highest_sequence_not_the_last_written(self):
         entries = [manifest(3), manifest(1), manifest(2)]
-        self.assertEqual(newest(entries).seq, 3)
+        tip = newest(entries)
+        assert tip is not None
+        self.assertEqual(tip.seq, 3)
         self.assertEqual(next_seq(entries), 4)
 
     def test_next_seq_starts_at_one(self):

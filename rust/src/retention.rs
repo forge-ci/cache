@@ -48,11 +48,7 @@ pub fn chains_of(entries: &[Manifest]) -> Vec<Chain> {
                 layers: vec![manifest],
             });
         } else {
-            built
-                .last_mut()
-                .expect("just pushed")
-                .layers
-                .push(manifest);
+            built.last_mut().expect("just pushed").layers.push(manifest);
         }
     }
     built
@@ -244,7 +240,9 @@ pub fn plan_sweep(
                     };
                 }
             }
-            let Some((identity, index)) = oldest else { break };
+            let Some((identity, index)) = oldest else {
+                break;
+            };
             surviving[identity].pop();
             for layer in &by_identity[identity][index].layers {
                 survived.retain(|seq| *seq != layer.seq);

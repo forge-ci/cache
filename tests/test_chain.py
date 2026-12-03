@@ -48,6 +48,7 @@ class PushPolicyTest(unittest.TestCase):
         entries = chain([1])
         plan = plan_push(entries, KEY, "id-a")
         self.assertEqual(plan.kind, DELTA)
+        assert plan.parent is not None
         self.assertEqual(plan.parent.digest, entries[-1].digest)
         self.assertEqual(plan.seq, 2)
 
@@ -94,6 +95,7 @@ class RestorePolicyTest(unittest.TestCase):
         plan = plan_restore(entries, "id-a")
         self.assertTrue(plan.hit)
         self.assertEqual([m.seq for m in plan.layers], [1, 2, 3])
+        assert plan.tip is not None
         self.assertEqual(plan.tip.seq, 3)
         self.assertEqual(plan.missing_bytes(), 100 + 200 + 300)
 

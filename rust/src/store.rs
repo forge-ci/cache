@@ -78,12 +78,7 @@ impl FileStore {
         let reader = match fs::read_dir(&directory) {
             Ok(reader) => reader,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => {
-                return Err(ManifestError(format!(
-                    "{}: {error}",
-                    directory.display()
-                )))
-            }
+            Err(error) => return Err(ManifestError(format!("{}: {error}", directory.display()))),
         };
         let mut found = Vec::new();
         for entry in reader {
@@ -268,8 +263,12 @@ impl FileStore {
                 if parse_seq(&name).is_err() {
                     continue;
                 }
-                let Some(parent) = path.parent() else { continue };
-                let Ok(relative) = parent.strip_prefix(&self.root) else { continue };
+                let Some(parent) = path.parent() else {
+                    continue;
+                };
+                let Ok(relative) = parent.strip_prefix(&self.root) else {
+                    continue;
+                };
                 let parts: Vec<&str> = relative
                     .components()
                     .filter_map(|component| component.as_os_str().to_str())
@@ -284,7 +283,7 @@ impl FileStore {
                 }
             }
         }
-        found.sort_by(|a, b| a.prefix().cmp(&b.prefix()));
+        found.sort_by_key(|a| a.prefix());
         Ok(found)
     }
 
@@ -318,7 +317,12 @@ impl FileStore {
     // -- publishing --------------------------------------------------------
     /// Plan, then write: the same two steps the Python CLI takes, so the
     /// decisions stay comparable.
-    pub fn publish(&self, key: &Key, identity: &str, stream: &Path) -> Result<Manifest, ManifestError> {
+    pub fn publish(
+        &self,
+        key: &Key,
+        identity: &str,
+        stream: &Path,
+    ) -> Result<Manifest, ManifestError> {
         let entries = self.entries(key)?;
         let plan = plan_push(&entries, key, identity, MAX_DELTA_CHAIN)?;
         let manifest = Manifest::from_value(
@@ -381,7 +385,11 @@ pub fn now() -> String {
 }
 
 /// Convenience for callers that only need "what is the newest compatible tip".
-pub fn tip_for(store: &FileStore, key: &Key, identity: &str) -> Result<Option<Manifest>, ManifestError> {
+pub fn tip_for(
+    store: &FileStore,
+    key: &Key,
+    identity: &str,
+) -> Result<Option<Manifest>, ManifestError> {
     Ok(newest(&for_identity(&store.entries(key)?, identity)))
 }
 
