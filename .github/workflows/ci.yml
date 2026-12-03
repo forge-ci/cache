@@ -1,9 +1,11 @@
 name: ci
 
-# The repo's own gate, run where it cannot be skipped: `./ci.py` is the same
-# command a developer runs locally (test + lint + rust), so a green PR means the
-# same thing in both places. Python 3.14 is required -- `compression.zstd` and
-# the layer packer use it.
+# The repo's own gate: `./ci.py` runs the same checks locally and in CI.
+# Python 3.14 is required -- `compression.zstd` and the layer packer use it.
+# Client-side lint attestation (`./push` / `prooft --push`) is optional; valid
+# `Ci-Attestation:` commit trailers skip `lint`, while unattested pushes run it
+# cleanly in CI. All test jobs (`oci`, `gate (test)`, `gate (rust)`) always run
+# (GATE-019).
 
 on:
   push:
@@ -19,6 +21,74 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify:
+    name: verify attestations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      attested: ${{ steps.verify.outputs.attested }}
+      trusted: ${{ steps.verify.outputs.trusted }}
+      skip_lint: ${{ steps.verify.outputs.skip_lint }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify client-optional lint attestations
+        id: verify
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/ci-lint"
+          git -C "$RUNNER_TEMP/ci-lint" fetch --depth 1 \
+            https://github.com/forge-ci/ci.yml.git f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+          git -C "$RUNNER_TEMP/ci-lint" checkout -q FETCH_HEAD
+          PYTHONPATH="$RUNNER_TEMP/ci-lint" python3 -m ci_lint local-gate verify \
+            --repo . --trust --github-output
+
+  select-pool:
+    name: select runner pool
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      runs-on: ${{ steps.pool.outputs.runs-on || '"ubuntu-24.04"' }}
+      pool: ${{ steps.pool.outputs.pool || 'false' }}
+    steps:
+      - name: Select Dell pool or hosted fallback
+        id: pool
+        continue-on-error: true
+        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        with:
+          labels: ${{ vars.FORGE_POOL_LABELS }}
+          fallback: ubuntu-24.04
+          lease-job: ci
+
+  lint:
+    name: lint (rust + python)
+    needs: [verify, select-pool]
+    if: ${{ !cancelled() && needs.verify.outputs.skip_lint != 'true' }}
+    runs-on: ${{ fromJSON(needs.select-pool.outputs.runs-on) }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv 🐍
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+          enable-cache: true
+
+      - name: Python lint (GATE-020) 🐍
+        run: uv run --python 3.14 ./ci.py lint
+
+      - name: Set up Soldr & Rust 🦀
+        uses: forge-ci/setup-soldr@v0
+
+      - name: Rust lint (soldr lint) 🦀
+        run: uv run --python 3.14 ./ci.py rust-lint
+
   # The OCI transport is only real if it talks to a registry. A localhost
   # `registry:2` accepts anonymous pushes, so this proves upload/tag/list/download
   # without any credential -- the credential question is only about *ghcr*.
@@ -42,8 +112,8 @@ jobs:
           python-version: "3.14"
           enable-cache: true
 
-      - name: Set up Rust 🦀
-        uses: dtolnay/rust-toolchain@stable
+      - name: Set up Soldr & Rust 🦀
+        uses: forge-ci/setup-soldr@v0
 
       # The embedded crate must be able to restore from the same registry the
       # Python side publishes to, or "two deployments of one model" is a slogan.
@@ -51,7 +121,7 @@ jobs:
         env:
           CACHECTL_TEST_REGISTRY: 127.0.0.1:5000
           CACHECTL_TEST_REGISTRY_SCHEME: http
-        run: cargo test --manifest-path rust/Cargo.toml --test registry
+        run: soldr cargo test --manifest-path rust/Cargo.toml --test registry
 
       - name: OCI round trip 🗄️
         env:
@@ -83,12 +153,13 @@ jobs:
 
   gate:
     name: gate (${{ matrix.lane }})
-    runs-on: ubuntu-24.04
+    needs: [select-pool]
+    runs-on: ${{ fromJSON(needs.select-pool.outputs.runs-on) }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        lane: [test, lint, rust]
+        lane: [test, rust]
     steps:
       - uses: actions/checkout@v4
 
@@ -98,11 +169,11 @@ jobs:
           python-version: "3.14"
           enable-cache: true
 
-      # The rust lane needs a toolchain; the test/lint lanes do not (and
-      # `ci.py` skips the lane when no cargo is present, so this is additive).
-      - name: Set up Rust 🦀
+      # The rust lane needs a toolchain; the test lane does not (and
+      # `ci.py` skips the rust interop tests when no soldr/cargo is present).
+      - name: Set up Soldr & Rust 🦀
         if: matrix.lane == 'rust'
-        uses: dtolnay/rust-toolchain@stable
+        uses: forge-ci/setup-soldr@v0
 
       - name: Gate ${{ matrix.lane }}
         run: uv run --python 3.14 ./ci.py ${{ matrix.lane }}

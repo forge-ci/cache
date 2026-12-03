@@ -4,12 +4,16 @@
 
 use cachelib::retention::{apply_sweep, orphan_blobs, plan_sweep};
 use cachelib::store::{digest_of, FileStore};
-use cachelib::{Key, Manifest, Kind};
+use cachelib::{Key, Kind, Manifest};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn tempdir(name: &str) -> PathBuf {
-    let base = std::env::temp_dir().join(format!("cachelib-retention-{}-{}", std::process::id(), name));
+    let base = std::env::temp_dir().join(format!(
+        "cachelib-retention-{}-{}",
+        std::process::id(),
+        name
+    ));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     base
@@ -25,7 +29,14 @@ fn other_key() -> Key {
 
 /// Publish SEQ entries whose kind is decided by BASE, writing real bytes so the
 /// store's digest check passes.
-fn publish(store: &FileStore, root: &PathBuf, key: &Key, seqs: &[u32], base: u32, identity: &str) -> Vec<Manifest> {
+fn publish(
+    store: &FileStore,
+    root: &Path,
+    key: &Key,
+    seqs: &[u32],
+    base: u32,
+    identity: &str,
+) -> Vec<Manifest> {
     let mut published: Vec<Manifest> = Vec::new();
     for seq in seqs {
         let payload = root.join(format!("{}-{}-{}.bin", key.family, key.platform, seq));
@@ -33,9 +44,15 @@ fn publish(store: &FileStore, root: &PathBuf, key: &Key, seqs: &[u32], base: u32
         let parent = if *seq == base || published.is_empty() {
             None
         } else {
-            published.last().map(|manifest: &Manifest| manifest.digest.clone())
+            published
+                .last()
+                .map(|manifest: &Manifest| manifest.digest.clone())
         };
-        let kind = if parent.is_none() { Kind::Full } else { Kind::Delta };
+        let kind = if parent.is_none() {
+            Kind::Full
+        } else {
+            Kind::Delta
+        };
         let manifest = Manifest::from_value(
             key.clone(),
             serde_json::json!({
@@ -67,18 +84,25 @@ fn a_sweep_deletes_the_planned_entries_and_their_blobs() {
     let store = FileStore::open(root.join("store"));
     // A base at 1, then deltas: one chain, so eviction needs a cap or a second chain.
     publish(&store, &root, &key(), &[1, 2], 1, "id-a");
-    publish(&store, &root, &key(), &[3, 4], 3, "id-a");   // second chain
+    publish(&store, &root, &key(), &[3, 4], 3, "id-a"); // second chain
 
     let entries = store.entries(&key()).unwrap();
     let plan = plan_sweep(&entries, &key(), 1, None, &[]).unwrap();
-    assert_eq!(plan.evict.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(
+        plan.evict.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
 
     let report = apply_sweep(&store, &plan, false).unwrap();
     assert_eq!(report.evicted, vec![1, 2]);
     assert_eq!(report.blobs_deleted.len(), 2, "both evicted blobs go");
     assert_eq!(store.entries(&key()).unwrap().len(), 2);
     for manifest in &plan.evict {
-        assert!(!blob(&store, manifest).exists(), "blob for s{} survived", manifest.seq);
+        assert!(
+            !blob(&store, manifest).exists(),
+            "blob for s{} survived",
+            manifest.seq
+        );
     }
 }
 
@@ -93,7 +117,11 @@ fn a_dry_run_deletes_nothing() {
     let plan = plan_sweep(&entries, &key(), 1, None, &[]).unwrap();
     let report = apply_sweep(&store, &plan, true).unwrap();
     assert_eq!(report.blobs_deleted.len(), 0);
-    assert_eq!(store.entries(&key()).unwrap().len(), 3, "nothing was removed");
+    assert_eq!(
+        store.entries(&key()).unwrap().len(),
+        3,
+        "nothing was removed"
+    );
 }
 
 #[test]
@@ -145,9 +173,17 @@ fn keys_are_discovered_across_owner_and_repository() {
     let store = FileStore::open(root.join("store"));
     publish(&store, &root, &key(), &[1], 1, "id-a");
     publish(&store, &root, &other_key(), &[1], 1, "id-a");
-    let prefixes: Vec<String> = store.keys().unwrap().iter().map(|key| key.prefix()).collect();
-    assert_eq!(prefixes, vec![
-        "FastLED/FastLED/app/linux-x64".to_string(),
-        "obs-rust/obs-studio/app/linux-x64".to_string(),
-    ]);
+    let prefixes: Vec<String> = store
+        .keys()
+        .unwrap()
+        .iter()
+        .map(|key| key.prefix())
+        .collect();
+    assert_eq!(
+        prefixes,
+        vec![
+            "FastLED/FastLED/app/linux-x64".to_string(),
+            "obs-rust/obs-studio/app/linux-x64".to_string(),
+        ]
+    );
 }

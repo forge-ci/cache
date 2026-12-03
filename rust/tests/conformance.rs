@@ -8,7 +8,7 @@
 
 use cachelib::{
     chain_of, for_identity, newest, next_seq, parse_seq, plan_push, plan_restore, seq_name, Key,
-    Manifest, Kind, MAX_DELTA_CHAIN,
+    Kind, Manifest, MAX_DELTA_CHAIN,
 };
 use serde_json::Value;
 
@@ -53,7 +53,10 @@ fn expected_seqs(case: &Value, field: &str) -> Vec<u32> {
 #[test]
 fn every_conformance_case_matches() {
     let doc = corpus();
-    assert_eq!(doc["max_delta_chain"].as_u64().unwrap() as usize, MAX_DELTA_CHAIN);
+    assert_eq!(
+        doc["max_delta_chain"].as_u64().unwrap() as usize,
+        MAX_DELTA_CHAIN
+    );
     let key = key_of(&doc);
     let cases = doc["cases"].as_array().expect("cases is an array");
     assert!(cases.len() >= 7, "the corpus must not shrink silently");
@@ -103,7 +106,11 @@ fn every_conformance_case_matches() {
                 "{name}: restore hit"
             );
             let seqs: Vec<u32> = plan.layers.iter().map(|layer| layer.seq).collect();
-            assert_eq!(seqs, expected_seqs(case, "restore"), "{name}: restore layers");
+            assert_eq!(
+                seqs,
+                expected_seqs(case, "restore"),
+                "{name}: restore layers"
+            );
         }
 
         if let Some(pin) = case.get("pin").filter(|value| !value.is_null()) {

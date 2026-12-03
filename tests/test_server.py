@@ -302,6 +302,7 @@ class LoggingTest(ServerTest):
             session = log.get(session_id)
         self.assertEqual([e["op"] for e in events], ["restore", "publish", "close"])
         self.assertEqual([e["ordinal"] for e in events], [1, 2, 3])
+        assert session is not None
         self.assertEqual(session.status, "closed")
         self.assertEqual(session.key, Key(**{k: KEY[k] for k in ("repo", "family", "platform")}))
 

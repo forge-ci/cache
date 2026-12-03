@@ -101,7 +101,9 @@ fn run() -> Result<(), String> {
             }
         }
         "plan" => {
-            let plan = store.plan(&key, &args.identity).map_err(|e| e.to_string())?;
+            let plan = store
+                .plan(&key, &args.identity)
+                .map_err(|e| e.to_string())?;
             println!(
                 "publish: {} s{:06} ({})",
                 plan.kind.as_str(),

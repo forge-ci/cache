@@ -56,6 +56,7 @@ class CorpusTest(unittest.TestCase):
                     self.assertIsNone(plan.parent)
                 else:
                     parent = next(m for m in manifests if m.seq == expect["parent"])
+                    assert plan.parent is not None
                     self.assertEqual(plan.parent.digest, parent.digest)
 
     def test_every_restore_expectation_holds(self):

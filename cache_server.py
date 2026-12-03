@@ -374,6 +374,7 @@ class Handler(BaseHTTPRequestHandler):
             self._open_session(log, session_id, allow_sealed=True)
             log.seal(session_id, outcome=outcome, detail=body.get("detail", ""))
             session = log.get(session_id)
+        assert session is not None
         self._send(200, {"id": session_id, "status": session.status, "outcome": outcome})
 
     def post_replay(self, match: re.Match, _query: dict) -> None:

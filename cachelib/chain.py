@@ -131,6 +131,7 @@ def plan_restore(
 def describe(plan: RestorePlan) -> str:
     if not plan.hit:
         return f"miss: {plan.reason}"
+    assert plan.tip is not None
     return (
         f"hit: s{plan.tip.seq:06d} via {len(plan.layers)} layer(s), "
         f"{plan.missing_bytes()} B to apply ({plan.reason})"
