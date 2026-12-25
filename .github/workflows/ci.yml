@@ -40,7 +40,7 @@ jobs:
           set -euo pipefail
           git init -q "$RUNNER_TEMP/ci-lint"
           git -C "$RUNNER_TEMP/ci-lint" fetch --depth 1 \
-            https://github.com/forge-ci/ci.yml.git f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+            https://github.com/forge-ci/ci.yml.git 5cc9e0a2ccbb526c5b3683e496551fcb5910e84f
           git -C "$RUNNER_TEMP/ci-lint" checkout -q FETCH_HEAD
           PYTHONPATH="$RUNNER_TEMP/ci-lint" python3 -m ci_lint local-gate verify \
             --repo . --trust --github-output
@@ -59,11 +59,11 @@ jobs:
       - name: Select Dell pool or hosted fallback
         id: pool
         continue-on-error: true
-        uses: forge-ci/ci.yml/actions/pool-select@f8fc3b6771d6fb9ca5444d86e7a88ef04a3057b7
+        uses: forge-ci/ci.yml/actions/pool-select@dbe7551a381fc67dc0bbbf6c01d13574fc32a9f8
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
+          onboarded-labels: ${{ vars.FORGE_POOL_LABELS }}
           fallback: ubuntu-24.04
-          lease-job: ci
 
   lint:
     name: lint (rust + python)
