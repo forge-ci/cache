@@ -1,6 +1,6 @@
 # GATE-020 (forge-ci/ci.yml#589/#603): Forge CI Python lint & type-check config.
 
-[tool.basedpyright]
+[tool.pyrighter]
 typeCheckingMode = "basic"
 pythonVersion = "3.14"
 include = ["cachelib", "cachectl.py", "cache_server.py", "ci.py", "tests"]
