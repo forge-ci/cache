@@ -53,18 +53,23 @@ fn publish(
         } else {
             Kind::Delta
         };
-        let manifest = Manifest::from_value(
-            key.clone(),
-            serde_json::json!({
-                "seq": seq,
-                "identity": identity,
-                "kind": kind.as_str(),
-                "parent": parent,
-                "digest": digest_of(&payload).unwrap(),
-                "bytes": fs::metadata(&payload).unwrap().len(),
-                "created_at": "2026-11-24T00:00:00Z",
-            }),
-        )
+        let manifest = Manifest {
+            key: key.clone(),
+            seq: *seq,
+            identity: identity.to_string(),
+            kind,
+            parent,
+            digest: digest_of(&payload).unwrap(),
+            bytes: fs::metadata(&payload).unwrap().len(),
+            created_at: "2026-11-24T00:00:00Z".to_string(),
+            git_ref: String::new(),
+            source_sha: String::new(),
+            run_id: String::new(),
+            entries: None,
+            tool: cachelib::DEFAULT_TOOL.to_string(),
+            schema: cachelib::DEFAULT_SCHEMA,
+        }
+        .validated()
         .unwrap();
         store.put_blob(&manifest, &payload).unwrap();
         store.put_manifest(&manifest).unwrap();
@@ -133,17 +138,23 @@ fn a_blob_shared_with_another_key_is_never_deleted() {
     // chain of an identity is never evicted, by design.
     publish(&store, &root, &key(), &[2], 2, "id-a");
     // The same bytes are published under another key: one blob, two references.
-    let shared = Manifest::from_value(
-        other_key(),
-        serde_json::json!({
-            "seq": 1,
-            "identity": "id-a",
-            "kind": "full",
-            "digest": mine[0].digest,
-            "bytes": mine[0].bytes,
-            "created_at": "2026-11-24T00:00:00Z",
-        }),
-    )
+    let shared = Manifest {
+        key: other_key(),
+        seq: 1,
+        identity: "id-a".to_string(),
+        kind: Kind::Full,
+        parent: None,
+        digest: mine[0].digest.clone(),
+        bytes: mine[0].bytes,
+        created_at: "2026-11-24T00:00:00Z".to_string(),
+        git_ref: String::new(),
+        source_sha: String::new(),
+        run_id: String::new(),
+        entries: None,
+        tool: cachelib::DEFAULT_TOOL.to_string(),
+        schema: cachelib::DEFAULT_SCHEMA,
+    }
+    .validated()
     .unwrap();
     store.put_manifest(&shared).unwrap();
     let path = blob(&store, &mine[0]);

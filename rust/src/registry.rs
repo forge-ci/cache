@@ -13,7 +13,8 @@
 //! * a manifest must not reference a blob the registry does not hold, so the empty
 //!   config descriptor is uploaded before the tag.
 
-use crate::{parse_seq, seq_name, Key, Manifest, ManifestError};
+use crate::{parse_seq, seq_name, Key, Kind, Manifest, ManifestError};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
@@ -22,6 +23,85 @@ use std::path::Path;
 pub const OCI_MANIFEST_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const LAYER_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
 pub const ARTIFACT_TYPE: &str = "application/vnd.forge-ci.cache.layer.v1";
+
+#[derive(Debug, Deserialize)]
+struct TagListResponse {
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OciLayerRead {
+    #[serde(default)]
+    digest: String,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OciAnnotationsRead {
+    #[serde(default, rename = "org.opencontainers.image.identity")]
+    identity: String,
+    #[serde(default, rename = "org.forge-ci.cache.kind")]
+    kind: String,
+    #[serde(default, rename = "org.forge-ci.cache.parent")]
+    parent: String,
+    #[serde(default, rename = "org.opencontainers.image.created")]
+    created: String,
+    #[serde(default, rename = "org.opencontainers.image.ref.name")]
+    git_ref: String,
+    #[serde(default, rename = "org.opencontainers.image.revision")]
+    revision: String,
+    #[serde(default, rename = "org.forge-ci.cache.run-id")]
+    run_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OciManifestRead {
+    #[serde(default)]
+    layers: Option<Vec<OciLayerRead>>,
+    #[serde(default)]
+    annotations: Option<OciAnnotationsRead>,
+}
+
+#[derive(Debug, Serialize)]
+struct OciDescriptorWrite<'a> {
+    #[serde(rename = "mediaType")]
+    media_type: &'a str,
+    digest: &'a str,
+    size: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct OciAnnotationsWrite<'a> {
+    #[serde(rename = "org.opencontainers.image.identity")]
+    identity: &'a str,
+    #[serde(rename = "org.forge-ci.cache.kind")]
+    kind: Kind,
+    #[serde(rename = "org.forge-ci.cache.parent")]
+    parent: &'a str,
+    #[serde(rename = "org.opencontainers.image.created")]
+    created: &'a str,
+    #[serde(rename = "org.opencontainers.image.ref.name")]
+    git_ref: &'a str,
+    #[serde(rename = "org.opencontainers.image.revision")]
+    revision: &'a str,
+    #[serde(rename = "org.forge-ci.cache.run-id")]
+    run_id: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct OciManifestWrite<'a> {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    #[serde(rename = "mediaType")]
+    media_type: &'a str,
+    #[serde(rename = "artifactType")]
+    artifact_type: &'a str,
+    config: OciDescriptorWrite<'a>,
+    layers: [OciDescriptorWrite<'a>; 1],
+    annotations: OciAnnotationsWrite<'a>,
+}
 
 /// Where the store lives. `scheme` is http for a localhost registry in tests.
 #[derive(Debug, Clone)]
@@ -140,15 +220,13 @@ impl OciStore {
             Ok(body) => body,
             Err(_) => return Ok(Vec::new()), // no repository yet is an empty store
         };
-        let document: serde_json::Value = serde_json::from_str(&listing)?;
+        let document: TagListResponse = serde_json::from_str(&listing)?;
         let mut found: Vec<Manifest> = Vec::new();
-        let tags = document.get("tags").and_then(|tags| tags.as_array());
-        for tag in tags.into_iter().flatten() {
-            let Some(name) = tag.as_str() else { continue };
-            if parse_seq(name).is_err() {
+        for name in document.tags.into_iter().flatten() {
+            if parse_seq(&name).is_err() {
                 continue;
             }
-            if let Some(manifest) = self.manifest_from_tag(name)? {
+            if let Some(manifest) = self.manifest_from_tag(&name)? {
                 found.push(manifest);
             }
         }
@@ -164,45 +242,34 @@ impl OciStore {
             Ok(body) => body,
             Err(_) => return Ok(None),
         };
-        let document: serde_json::Value = serde_json::from_str(&body)?;
-        let annotation = |name: &str| {
-            document
-                .get("annotations")
-                .and_then(|value| value.get(name))
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-                .to_string()
-        };
+        let document: OciManifestRead = serde_json::from_str(&body)?;
+        let annotations = document.annotations.unwrap_or_default();
         let layer = document
-            .get("layers")
-            .and_then(|layers| layers.get(0))
+            .layers
+            .and_then(|layers| layers.into_iter().next())
             .ok_or_else(|| ManifestError(format!("{tag} has no layers")))?;
         let seq = parse_seq(tag)?;
+        let kind = Kind::parse(&annotations.kind)?;
         // An empty annotation means "no parent"; Some("") would fail validation
         // as a full layer with a parent, and the entry would silently vanish.
-        let parent = {
-            let value = annotation("org.forge-ci.cache.parent");
-            if value.is_empty() {
-                None
-            } else {
-                Some(value)
-            }
-        };
-        Manifest::from_value(
-            self.key.clone(),
-            serde_json::json!({
-                "seq": seq,
-                "identity": annotation("org.opencontainers.image.identity"),
-                "kind": annotation("org.forge-ci.cache.kind"),
-                "parent": parent,
-                "digest": layer.get("digest").and_then(|value| value.as_str()).unwrap_or(""),
-                "bytes": layer.get("size").and_then(|value| value.as_u64()).unwrap_or(0),
-                "created_at": annotation("org.opencontainers.image.created"),
-                "ref": annotation("org.opencontainers.image.ref.name"),
-                "source_sha": annotation("org.opencontainers.image.revision"),
-                "run_id": annotation("org.forge-ci.cache.run-id"),
-            }),
-        )
+        let parent = (!annotations.parent.is_empty()).then_some(annotations.parent);
+        Manifest {
+            key: self.key.clone(),
+            seq,
+            identity: annotations.identity,
+            kind,
+            parent,
+            digest: layer.digest,
+            bytes: layer.size,
+            created_at: annotations.created,
+            git_ref: annotations.git_ref,
+            source_sha: annotations.revision,
+            run_id: annotations.run_id,
+            entries: None,
+            tool: crate::DEFAULT_TOOL.to_string(),
+            schema: crate::DEFAULT_SCHEMA,
+        }
+        .validated()
         .map(Some)
     }
 
@@ -225,26 +292,31 @@ impl OciStore {
         let config_digest = format!("sha256:{:x}", hasher.finalize());
         self.upload(&config_digest, &config)?;
 
-        let document = serde_json::json!({
-            "schemaVersion": 2,
-            "mediaType": OCI_MANIFEST_TYPE,
-            "artifactType": ARTIFACT_TYPE,
-            "config": {
-                "mediaType": "application/vnd.oci.empty.v1+json",
-                "digest": config_digest,
-                "size": config.len(),
+        let document = OciManifestWrite {
+            schema_version: 2,
+            media_type: OCI_MANIFEST_TYPE,
+            artifact_type: ARTIFACT_TYPE,
+            config: OciDescriptorWrite {
+                media_type: "application/vnd.oci.empty.v1+json",
+                digest: &config_digest,
+                size: config.len() as u64,
             },
-            "layers": [{ "mediaType": LAYER_TYPE, "digest": manifest.digest, "size": manifest.bytes }],
-            "annotations": {
-                "org.opencontainers.image.identity": manifest.identity,
-                "org.forge-ci.cache.kind": manifest.kind,
-                "org.forge-ci.cache.parent": manifest.parent.clone().unwrap_or_default(),
-                "org.opencontainers.image.created": manifest.created_at,
-                "org.opencontainers.image.ref.name": manifest.git_ref,
-                "org.opencontainers.image.revision": manifest.source_sha,
-                "org.forge-ci.cache.run-id": manifest.run_id,
+            layers: [OciDescriptorWrite {
+                media_type: LAYER_TYPE,
+                digest: &manifest.digest,
+                size: manifest.bytes,
+            }],
+            annotations: OciAnnotationsWrite {
+                identity: &manifest.identity,
+                kind: manifest.kind,
+                parent: manifest.parent.as_deref().unwrap_or(""),
+                created: &manifest.created_at,
+                git_ref: &manifest.git_ref,
+                revision: &manifest.source_sha,
+                run_id: &manifest.run_id,
             },
-        });
+        };
+        let payload = serde_json::to_string(&document)?;
         let tag = manifest.key.tag(manifest.seq)?;
         let url = format!(
             "{}/v2/{}/manifests/{tag}",
@@ -256,7 +328,7 @@ impl OciStore {
             request = request.set("Authorization", &auth);
         }
         request
-            .send_string(&document.to_string())
+            .send_string(&payload)
             .map(|_| ())
             .map_err(|error| status_error("manifest PUT", error))
     }
@@ -340,18 +412,23 @@ impl OciStore {
         let bytes = fs::metadata(stream)
             .map_err(|error| ManifestError(format!("{}: {error}", stream.display())))?
             .len();
-        let manifest = Manifest::from_value(
-            self.key.clone(),
-            serde_json::json!({
-                "seq": plan.seq,
-                "identity": identity,
-                "kind": plan.kind.as_str(),
-                "parent": plan.parent,
-                "digest": crate::store::digest_of(stream)?,
-                "bytes": bytes,
-                "created_at": crate::store::now(),
-            }),
-        )?;
+        let manifest = Manifest {
+            key: self.key.clone(),
+            seq: plan.seq,
+            identity: identity.to_string(),
+            kind: plan.kind,
+            parent: plan.parent,
+            digest: crate::store::digest_of(stream)?,
+            bytes,
+            created_at: crate::store::now(),
+            git_ref: String::new(),
+            source_sha: String::new(),
+            run_id: String::new(),
+            entries: None,
+            tool: crate::DEFAULT_TOOL.to_string(),
+            schema: crate::DEFAULT_SCHEMA,
+        }
+        .validated()?;
         self.put_blob(&manifest, stream)?;
         Ok(manifest)
     }

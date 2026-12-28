@@ -33,7 +33,9 @@ fn manifests_of(key: &Key, case: &Value) -> Vec<Manifest> {
         .as_array()
         .expect("manifests is an array")
         .iter()
-        .map(|entry| Manifest::from_value(key.clone(), entry.clone()).expect("fixture manifest"))
+        .map(|entry| {
+            Manifest::from_wire(key.clone(), &entry.to_string()).expect("fixture manifest")
+        })
         .collect()
 }
 

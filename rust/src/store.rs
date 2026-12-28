@@ -325,20 +325,25 @@ impl FileStore {
     ) -> Result<Manifest, ManifestError> {
         let entries = self.entries(key)?;
         let plan = plan_push(&entries, key, identity, MAX_DELTA_CHAIN)?;
-        let manifest = Manifest::from_value(
-            key.clone(),
-            serde_json::json!({
-                "seq": plan.seq,
-                "identity": identity,
-                "kind": plan.kind.as_str(),
-                "parent": plan.parent,
-                "digest": digest_of(stream)?,
-                "bytes": fs::metadata(stream)
-                    .map_err(|error| ManifestError(format!("{}: {error}", stream.display())))?
-                    .len(),
-                "created_at": now(),
-            }),
-        )?;
+        let manifest = Manifest {
+            key: key.clone(),
+            seq: plan.seq,
+            identity: identity.to_string(),
+            kind: plan.kind,
+            parent: plan.parent,
+            digest: digest_of(stream)?,
+            bytes: fs::metadata(stream)
+                .map_err(|error| ManifestError(format!("{}: {error}", stream.display())))?
+                .len(),
+            created_at: now(),
+            git_ref: String::new(),
+            source_sha: String::new(),
+            run_id: String::new(),
+            entries: None,
+            tool: crate::DEFAULT_TOOL.to_string(),
+            schema: crate::DEFAULT_SCHEMA,
+        }
+        .validated()?;
         self.put_blob(&manifest, stream)?;
         self.put_manifest(&manifest)?;
         Ok(manifest)

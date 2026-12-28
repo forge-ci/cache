@@ -15,22 +15,31 @@ Lanes:
 
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+
+from cachelib._env import EnvKey, child_env, get_env_flag, set_env
 
 ROOT = Path(__file__).resolve().parent
 CACHE_DIR = ROOT / ".cache"
 
 
-def run(command: list[str], env: dict[str, str] | None = None, cwd: Path | None = None) -> int:
+def run(
+    command: list[str],
+    env: Mapping[EnvKey, str] | None = None,
+    cwd: Path | None = None,
+) -> int:
     print(f"+ {' '.join(command)}", flush=True)
+    overrides: dict[EnvKey, str] = {EnvKey.PYTHONPATH: str(ROOT)}
+    if env:
+        overrides.update(env)
     return subprocess.run(
         command,
         cwd=cwd or ROOT,
-        env={**os.environ, "PYTHONPATH": str(ROOT), **(env or {})},
+        env=child_env(overrides),
         check=False,
     ).returncode
 
@@ -49,7 +58,7 @@ def run_soldr_lint_cached(
         print("soldr is required for all linting (forge-ci/ci.yml#775)", file=sys.stderr)
         return 1
 
-    no_cache = os.environ.get("SOLDR_LINT_NO_CACHE") == "1"
+    no_cache = get_env_flag(EnvKey.SOLDR_LINT_NO_CACHE)
     use_fp = not no_cache and shutil.which("zccache") is not None
     cache_file = CACHE_DIR / cache_name
 
@@ -156,7 +165,7 @@ GATES = {
 def main(argv: list[str]) -> int:
     args = argv[1:]
     if "--no-cache" in args:
-        os.environ["SOLDR_LINT_NO_CACHE"] = "1"
+        set_env(EnvKey.SOLDR_LINT_NO_CACHE, "1")
         args = [arg for arg in args if arg != "--no-cache"]
     requested = args or ["all"]
     lanes = list(GATES) if requested == ["all"] else requested

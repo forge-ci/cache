@@ -12,7 +12,7 @@ from pathlib import Path
 
 import cache_server
 from cachelib.manifest import Key
-from cachelib.sessions import SessionLog
+from cachelib.sessions import SessionLog, SessionOp, SessionStatus
 
 KEY = {
     "repo": "obs-rust/obs-studio",
@@ -300,10 +300,13 @@ class LoggingTest(ServerTest):
         with SessionLog(self.state.db_path) as log:
             events = log.events(session_id)
             session = log.get(session_id)
-        self.assertEqual([e["op"] for e in events], ["restore", "publish", "close"])
-        self.assertEqual([e["ordinal"] for e in events], [1, 2, 3])
+        self.assertEqual(
+            [e.op for e in events],
+            [SessionOp.RESTORE, SessionOp.PUBLISH, SessionOp.CLOSE],
+        )
+        self.assertEqual([e.ordinal for e in events], [1, 2, 3])
         assert session is not None
-        self.assertEqual(session.status, "closed")
+        self.assertEqual(session.status, SessionStatus.CLOSED)
         self.assertEqual(session.key, Key(**{k: KEY[k] for k in ("repo", "family", "platform")}))
 
 

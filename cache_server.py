@@ -34,16 +34,25 @@ import re
 import sys
 import tempfile
 import urllib.parse
-from dataclasses import asdict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Protocol, TypedDict
 
+from cachelib._env import EnvKey, get_env, get_env_flag, get_env_int
 from cachelib.chain import plan_push, plan_restore
-from cachelib.manifest import Manifest, ManifestError
-from cachelib.retention import SweepScheduler, sweep_all
+from cachelib.manifest import Key, LayerKind, Manifest, ManifestError
+from cachelib.retention import SweepReport, SweepReportWire, SweepScheduler, sweep_all
 from cachelib.sessions import (
+    ReplayStep,
+    ReplayStepWire,
     Session,
+    SessionEvent,
+    SessionEventWire,
     SessionLog,
+    SessionStatus,
     publish_signature,
     record_publish,
     record_restore,
@@ -52,24 +61,411 @@ from cachelib.sessions import (
 )
 from cachelib.store import FileStore, digest_of
 
-ROUTES = {
-    "sessions": re.compile(r"^/sessions$"),
-    "session": re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})$"),
-    "restore": re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/restore$"),
-    "publish": re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/publish$"),
-    "close": re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/close$"),
-    "replay": re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/replay$"),
-    "blob": re.compile(r"^/blobs/(?P<digest>sha256:[0-9a-f]{64})$"),
-    "layer_blob": re.compile(r"^/layer-blobs/(?P<digest>sha256:[0-9a-f]{64})$"),
-    "sweep": re.compile(r"^/sweep$"),
-    "health": re.compile(r"^/health$"),
+QueryParams = dict[str, list[str]]
+
+
+class HttpMethod(Enum):
+    GET = "GET"
+    POST = "POST"
+
+
+class RouteName(Enum):
+    SESSIONS = "sessions"
+    SESSION = "session"
+    RESTORE = "restore"
+    PUBLISH = "publish"
+    CLOSE = "close"
+    REPLAY = "replay"
+    BLOB = "blob"
+    LAYER_BLOB = "layer_blob"
+    SWEEP = "sweep"
+    HEALTH = "health"
+
+
+ROUTES: dict[RouteName, re.Pattern[str]] = {
+    RouteName.SESSIONS: re.compile(r"^/sessions$"),
+    RouteName.SESSION: re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})$"),
+    RouteName.RESTORE: re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/restore$"),
+    RouteName.PUBLISH: re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/publish$"),
+    RouteName.CLOSE: re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/close$"),
+    RouteName.REPLAY: re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/replay$"),
+    RouteName.BLOB: re.compile(r"^/blobs/(?P<digest>sha256:[0-9a-f]{64})$"),
+    RouteName.LAYER_BLOB: re.compile(r"^/layer-blobs/(?P<digest>sha256:[0-9a-f]{64})$"),
+    RouteName.SWEEP: re.compile(r"^/sweep$"),
+    RouteName.HEALTH: re.compile(r"^/health$"),
 }
 
-MAX_PUBLISH_BYTES = int(os.environ.get("CACHECTL_MAX_PUBLISH_BYTES", 8 << 30))
+MAX_PUBLISH_BYTES = get_env_int(EnvKey.CACHECTL_MAX_PUBLISH_BYTES, 8 << 30)
 # A cache that anyone can write to is a cache anyone can poison. When the service
 # is reachable beyond localhost, set CACHECTL_TOKEN and the client's
 # FLEET_CACHE_TOKEN, and every request must carry it.
-AUTH_TOKEN = os.environ.get("CACHECTL_TOKEN", "").strip()
+AUTH_TOKEN = get_env(EnvKey.CACHECTL_TOKEN).strip()
+
+
+class WireSerializable(Protocol):
+    def to_wire(self) -> Mapping[str, object]: ...
+
+
+class ErrorWire(TypedDict):
+    error: str
+
+
+class HealthWire(TypedDict):
+    ok: bool
+    store: str
+    db: str
+    keys: int
+    has_sessions: bool
+
+
+class SessionWire(TypedDict, total=False):
+    id: str
+    repo: str
+    family: str
+    platform: str
+    identity: str
+    ref: str
+    sha: str
+    run_id: str
+    job: str
+    started_at: str
+    status: str
+    events: list[SessionEventWire]
+
+
+class SessionsListWire(TypedDict):
+    sessions: list[SessionWire]
+
+
+class RestoreLayerWire(TypedDict):
+    seq: int
+    digest: str
+    bytes: int
+    kind: str
+
+
+class RestoreWire(TypedDict):
+    hit: bool
+    reason: str
+    layers: list[RestoreLayerWire]
+    bytes: int
+    signature: str
+
+
+class PublishWire(TypedDict):
+    kind: str
+    seq: int
+    digest: str
+    bytes: int
+    signature: str
+
+
+class SweepWire(TypedDict):
+    dry_run: bool
+    keys: int
+    reports: list[SweepReportWire]
+
+
+class CloseWire(TypedDict):
+    id: str
+    status: str
+    outcome: str
+
+
+class ReplayWire(TypedDict):
+    session: str
+    dry_run: bool
+    identical: bool
+    steps: list[ReplayStepWire]
+
+
+@dataclass(frozen=True)
+class ErrorResponse:
+    error: str
+
+    def to_wire(self) -> ErrorWire:
+        return {"error": self.error}
+
+
+@dataclass(frozen=True)
+class HealthResponse:
+    ok: bool
+    store: str
+    db: str
+    keys: int
+    has_sessions: bool
+
+    def to_wire(self) -> HealthWire:
+        return {
+            "ok": self.ok,
+            "store": self.store,
+            "db": self.db,
+            "keys": self.keys,
+            "has_sessions": self.has_sessions,
+        }
+
+
+@dataclass(frozen=True)
+class SessionResponse:
+    id: str
+    repo: str
+    family: str
+    platform: str
+    identity: str
+    ref: str
+    sha: str
+    run_id: str
+    job: str
+    started_at: str
+    status: SessionStatus
+    events: tuple[SessionEvent, ...] | None = None
+
+    @classmethod
+    def from_session(
+        cls,
+        session: Session,
+        events: tuple[SessionEvent, ...] | None = None,
+    ) -> SessionResponse:
+        return cls(
+            id=session.id,
+            repo=session.key.repo,
+            family=session.key.family,
+            platform=session.key.platform,
+            identity=session.identity,
+            ref=session.ref,
+            sha=session.sha,
+            run_id=session.run_id,
+            job=session.job,
+            started_at=session.started_at,
+            status=session.status,
+            events=events,
+        )
+
+    def to_wire(self) -> SessionWire:
+        wire: SessionWire = {
+            "id": self.id,
+            "repo": self.repo,
+            "family": self.family,
+            "platform": self.platform,
+            "identity": self.identity,
+            "ref": self.ref,
+            "sha": self.sha,
+            "run_id": self.run_id,
+            "job": self.job,
+            "started_at": self.started_at,
+            "status": self.status.value,
+        }
+        if self.events is not None:
+            wire["events"] = [event.to_wire() for event in self.events]
+        return wire
+
+
+@dataclass(frozen=True)
+class SessionsListResponse:
+    sessions: tuple[SessionResponse, ...]
+
+    def to_wire(self) -> SessionsListWire:
+        return {"sessions": [session.to_wire() for session in self.sessions]}
+
+
+@dataclass(frozen=True)
+class RestoreLayerResponse:
+    seq: int
+    digest: str
+    bytes: int
+    kind: LayerKind
+
+    def to_wire(self) -> RestoreLayerWire:
+        return {
+            "seq": self.seq,
+            "digest": self.digest,
+            "bytes": self.bytes,
+            "kind": self.kind.value,
+        }
+
+
+@dataclass(frozen=True)
+class RestoreResponse:
+    hit: bool
+    reason: str
+    layers: tuple[RestoreLayerResponse, ...]
+    bytes: int
+    signature: str
+
+    def to_wire(self) -> RestoreWire:
+        return {
+            "hit": self.hit,
+            "reason": self.reason,
+            "layers": [layer.to_wire() for layer in self.layers],
+            "bytes": self.bytes,
+            "signature": self.signature,
+        }
+
+
+@dataclass(frozen=True)
+class PublishResponse:
+    kind: LayerKind
+    seq: int
+    digest: str
+    bytes: int
+    signature: str
+
+    def to_wire(self) -> PublishWire:
+        return {
+            "kind": self.kind.value,
+            "seq": self.seq,
+            "digest": self.digest,
+            "bytes": self.bytes,
+            "signature": self.signature,
+        }
+
+
+@dataclass(frozen=True)
+class SweepResponse:
+    dry_run: bool
+    keys: int
+    reports: tuple[SweepReport, ...]
+
+    def to_wire(self) -> SweepWire:
+        return {
+            "dry_run": self.dry_run,
+            "keys": self.keys,
+            "reports": [report.to_wire() for report in self.reports],
+        }
+
+
+@dataclass(frozen=True)
+class CloseResponse:
+    id: str
+    status: SessionStatus
+    outcome: SessionStatus
+
+    def to_wire(self) -> CloseWire:
+        return {
+            "id": self.id,
+            "status": self.status.value,
+            "outcome": self.outcome.value,
+        }
+
+
+@dataclass(frozen=True)
+class ReplayResponse:
+    session: str
+    dry_run: bool
+    identical: bool
+    steps: tuple[ReplayStep, ...]
+
+    def to_wire(self) -> ReplayWire:
+        return {
+            "session": self.session,
+            "dry_run": self.dry_run,
+            "identical": self.identical,
+            "steps": [step.to_wire() for step in self.steps],
+        }
+
+
+@dataclass(frozen=True)
+class OpenSessionRequest:
+    repo: str
+    family: str
+    platform: str
+    identity: str
+    ref: str
+    sha: str
+    run_id: str
+    job: str
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> OpenSessionRequest:
+        required: dict[str, str] = {}
+        for field_name in ("repo", "family", "platform", "identity"):
+            value = raw.get(field_name)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{field_name} is required")
+            required[field_name] = value
+        return cls(
+            repo=required["repo"],
+            family=required["family"],
+            platform=required["platform"],
+            identity=required["identity"],
+            ref=_optional_str(raw, "ref"),
+            sha=_optional_str(raw, "sha"),
+            run_id=_optional_str(raw, "run_id"),
+            job=_optional_str(raw, "job"),
+        )
+
+
+@dataclass(frozen=True)
+class SweepRequest:
+    keep: int
+    max_bytes: int | None
+    protect: frozenset[str]
+    dry_run: bool
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> SweepRequest:
+        raw_keep = raw.get("keep", 2)
+        if isinstance(raw_keep, bool) or not isinstance(raw_keep, (int, str)):
+            raise ValueError("keep must be an integer")
+        keep = int(raw_keep)
+        if keep < 1:
+            # Validate the request, not the store: a bad keep is a bad keep even
+            # when there is nothing to sweep.
+            raise ValueError("keep must be at least 1")
+        raw_max_bytes = raw.get("max_bytes")
+        if raw_max_bytes is None:
+            max_bytes: int | None = None
+        elif isinstance(raw_max_bytes, bool) or not isinstance(raw_max_bytes, int):
+            raise ValueError("max_bytes must be an integer or null")
+        else:
+            max_bytes = raw_max_bytes
+        raw_protect = raw.get("protect")
+        if raw_protect is None:
+            protect: frozenset[str] = frozenset()
+        elif isinstance(raw_protect, list) and all(isinstance(item, str) for item in raw_protect):
+            protect = frozenset(raw_protect)
+        else:
+            raise ValueError("protect must be a list of digest strings")
+        return cls(
+            keep=keep,
+            max_bytes=max_bytes,
+            protect=protect,
+            dry_run=bool(raw.get("dry_run", True)),
+        )
+
+
+@dataclass(frozen=True)
+class CloseRequest:
+    outcome: SessionStatus
+    detail: str
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> CloseRequest:
+        raw_outcome = raw.get("outcome", SessionStatus.CLOSED.value)
+        if not isinstance(raw_outcome, str):
+            raise ValueError("outcome must be a string")
+        outcome = SessionStatus.parse(raw_outcome)
+        if outcome is SessionStatus.OPEN:
+            raise ValueError("close outcome must be 'closed' or 'failed'")
+        return cls(outcome=outcome, detail=_optional_str(raw, "detail"))
+
+
+@dataclass(frozen=True)
+class ReplayRequest:
+    dry_run: bool
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> ReplayRequest:
+        return cls(dry_run=bool(raw.get("dry_run", True)))
+
+
+def _optional_str(raw: Mapping[str, object], field_name: str) -> str:
+    value = raw.get(field_name, "")
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    return value
 
 
 class Conflict(ValueError):
@@ -90,22 +486,6 @@ class State:
         return FileStore(self.store_root)
 
 
-def session_json(session: Session) -> dict:
-    return {
-        "id": session.id,
-        "repo": session.key.repo,
-        "family": session.key.family,
-        "platform": session.key.platform,
-        "identity": session.identity,
-        "ref": session.ref,
-        "sha": session.sha,
-        "run_id": session.run_id,
-        "job": session.job,
-        "started_at": session.started_at,
-        "status": session.status,
-    }
-
-
 class Handler(BaseHTTPRequestHandler):
     state: State  # set by the factory
     protocol_version = "HTTP/1.1"
@@ -118,17 +498,21 @@ class Handler(BaseHTTPRequestHandler):
         return header == f"Bearer {AUTH_TOKEN}"
 
     def log_message(self, fmt: str, *args: object) -> None:  # noqa: A003
-        if os.environ.get("CACHECTL_VERBOSE"):
+        if get_env_flag(EnvKey.CACHECTL_VERBOSE):
             sys.stderr.write(f"{self.address_string()} {fmt % args}\n")
 
     def _send(
         self,
         code: int,
-        payload: dict | None = None,
+        payload: WireSerializable | None = None,
         body: bytes | None = None,
         content_type: str = "application/json",
     ) -> None:
-        data = body if body is not None else json.dumps(payload or {}).encode()
+        data = (
+            body
+            if body is not None
+            else json.dumps(payload.to_wire() if payload is not None else {}).encode()
+        )
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
@@ -136,7 +520,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _error(self, code: int, message: str) -> None:
-        self._send(code, {"error": message})
+        self._send(code, ErrorResponse(message))
 
     def _body(self) -> bytes:
         length = int(self.headers.get("Content-Length") or 0)
@@ -144,36 +528,36 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError(f"body of {length} bytes is outside the accepted range")
         return self.rfile.read(length) if length else b""
 
-    def _json_body(self) -> dict:
+    def _json_body(self) -> dict[str, object]:
         raw = self._body()
         if not raw:
             return {}
         try:
-            parsed = json.loads(raw)
+            parsed: object = json.loads(raw)
         except json.JSONDecodeError as error:
             raise ValueError(f"body is not JSON: {error}") from error
         if not isinstance(parsed, dict):
             raise ValueError("body must be a JSON object")
-        return parsed
+        return {str(key): value for key, value in parsed.items()}
 
     # -- routing -----------------------------------------------------------
     def do_GET(self) -> None:
-        self._route("GET")
+        self._route(HttpMethod.GET)
 
     def do_POST(self) -> None:
-        self._route("POST")
+        self._route(HttpMethod.POST)
 
-    def _route(self, method: str) -> None:
+    def _route(self, method: HttpMethod) -> None:
         if not self._authorised():
             self._error(401, "missing or wrong bearer token")
             return
         parsed = urllib.parse.urlsplit(self.path)
-        for name, pattern in ROUTES.items():
+        for route, pattern in ROUTES.items():
             if (match := pattern.match(parsed.path)) is None:
                 continue
-            handler = getattr(self, f"{method.lower()}_{name}", None)
+            handler = getattr(self, f"{method.value.lower()}_{route.value}", None)
             if handler is None:
-                self._error(405, f"{method} is not allowed on {parsed.path}")
+                self._error(405, f"{method.value} is not allowed on {parsed.path}")
                 return
             try:
                 handler(match, urllib.parse.parse_qs(parsed.query))
@@ -193,87 +577,85 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, f"no route for {parsed.path}")
 
     # -- operations --------------------------------------------------------
-    def get_health(self, _match: re.Match, _query: dict) -> None:
+    def get_health(self, _match: re.Match[str], _query: QueryParams) -> None:
         with self.state.log() as log:
             sessions = log.sessions(limit=1)
         store = self.state.store()
         self._send(
             200,
-            {
-                "ok": True,
-                "store": str(self.state.store_root),
-                "db": str(self.state.db_path),
-                "keys": len(store.keys()),
-                "has_sessions": bool(sessions),
-            },
+            HealthResponse(
+                ok=True,
+                store=str(self.state.store_root),
+                db=str(self.state.db_path),
+                keys=len(store.keys()),
+                has_sessions=bool(sessions),
+            ),
         )
 
-    def post_sessions(self, _match: re.Match, _query: dict) -> None:
-        body = self._json_body()
-        for field in ("repo", "family", "platform", "identity"):
-            if not body.get(field):
-                raise ValueError(f"{field} is required")
-        from cachelib.manifest import Key
-
-        key = Key(body["repo"], body["family"], body["platform"])
+    def post_sessions(self, _match: re.Match[str], _query: QueryParams) -> None:
+        req = OpenSessionRequest.from_mapping(self._json_body())
+        key = Key(req.repo, req.family, req.platform)
         with self.state.log() as log:
             session = log.open(
                 key,
-                body["identity"],
-                ref=body.get("ref", ""),
-                sha=body.get("sha", ""),
-                run_id=body.get("run_id", ""),
-                job=body.get("job", ""),
+                req.identity,
+                ref=req.ref,
+                sha=req.sha,
+                run_id=req.run_id,
+                job=req.job,
             )
-            payload = session_json(session)
-        payload["events"] = []
-        self._send(201, payload)
+            response = SessionResponse.from_session(session, events=())
+        self._send(201, response)
 
-    def get_sessions(self, _match: re.Match, query: dict) -> None:
+    def get_sessions(self, _match: re.Match[str], query: QueryParams) -> None:
         repo = (query.get("repo") or [None])[0]
         limit = int((query.get("limit") or ["50"])[0])
         with self.state.log() as log:
             sessions = log.sessions(repo=repo, limit=limit)
-        self._send(200, {"sessions": [session_json(s) for s in sessions]})
+        self._send(
+            200,
+            SessionsListResponse(
+                sessions=tuple(SessionResponse.from_session(s) for s in sessions),
+            ),
+        )
 
-    def get_session(self, match: re.Match, _query: dict) -> None:
+    def get_session(self, match: re.Match[str], _query: QueryParams) -> None:
         session_id = match["id"]
         with self.state.log() as log:
             session = log.get(session_id)
             if session is None:
                 raise KeyError(f"no session {session_id}")
-            payload = session_json(session)
-            payload["events"] = log.events(session_id)
-        self._send(200, payload)
+            response = SessionResponse.from_session(session, events=tuple(log.events(session_id)))
+        self._send(200, response)
 
-    def post_restore(self, match: re.Match, _query: dict) -> None:
+    def post_restore(self, match: re.Match[str], _query: QueryParams) -> None:
         session_id = match["id"]
         with self.state.log() as log:
             session = self._open_session(log, session_id)
             plan = plan_restore(self.state.store().entries(session.key), session.identity)
             record_restore(log, session_id, plan)
-            layers = [
-                {
-                    "seq": layer.seq,
-                    "digest": layer.digest,
-                    "bytes": layer.bytes,
-                    "kind": layer.kind,
-                }
+            layers = tuple(
+                RestoreLayerResponse(
+                    seq=layer.seq,
+                    digest=layer.digest,
+                    bytes=layer.bytes,
+                    kind=layer.kind,
+                )
                 for layer in plan.layers
-            ]
+            )
             signature = restore_signature(plan)
         self._send(
             200,
-            {
-                "hit": plan.hit,
-                "reason": plan.reason,
-                "layers": layers,
-                "bytes": plan.missing_bytes(),
-                "signature": signature,
-            },
+            RestoreResponse(
+                hit=plan.hit,
+                reason=plan.reason,
+                layers=layers,
+                bytes=plan.missing_bytes(),
+                signature=signature,
+            ),
         )
 
-    def post_publish(self, match: re.Match, _query: dict) -> None:
+    def post_publish(self, match: re.Match[str], _query: QueryParams) -> None:
         session_id = match["id"]
         with self.state.log() as log:
             session = self._open_session(log, session_id)
@@ -303,36 +685,39 @@ class Handler(BaseHTTPRequestHandler):
             record_publish(log, session_id, plan, manifest)
         self._send(
             201,
-            {
-                "kind": manifest.kind,
-                "seq": manifest.seq,
-                "digest": manifest.digest,
-                "bytes": manifest.bytes,
-                "signature": publish_signature(plan),
-            },
+            PublishResponse(
+                kind=manifest.kind,
+                seq=manifest.seq,
+                digest=manifest.digest,
+                bytes=manifest.bytes,
+                signature=publish_signature(plan),
+            ),
         )
 
-    def post_sweep(self, _match: re.Match, _query: dict) -> None:
+    def post_sweep(self, _match: re.Match[str], _query: QueryParams) -> None:
         """Bound the store: the scheduled sweep, on demand.
 
         Defaults to a dry run on purpose -- deletion is an administrative decision
         and a caller that wants it has to say so. A sweep never blocks a publish.
         """
-        body = self._json_body()
-        keep = int(body.get("keep", 2))
-        if keep < 1:
-            # Validate the request, not the store: a bad keep is a bad keep even
-            # when there is nothing to sweep.
-            raise ValueError("keep must be at least 1")
-        max_bytes = body.get("max_bytes")
-        protect = set(body.get("protect") or [])
-        dry_run = bool(body.get("dry_run", True))
+        req = SweepRequest.from_mapping(self._json_body())
         reports = sweep_all(
-            self.state.store(), keep=keep, max_bytes=max_bytes, protect=protect, dry_run=dry_run
+            self.state.store(),
+            keep=req.keep,
+            max_bytes=req.max_bytes,
+            protect=set(req.protect),
+            dry_run=req.dry_run,
         )
-        self._send(200, {"dry_run": dry_run, "keys": len(reports), "reports": reports})
+        self._send(
+            200,
+            SweepResponse(
+                dry_run=req.dry_run,
+                keys=len(reports),
+                reports=tuple(reports),
+            ),
+        )
 
-    def get_blob(self, match: re.Match, _query: dict) -> None:
+    def get_blob(self, match: re.Match[str], _query: QueryParams) -> None:
         digest = match["digest"]
         store = self.state.store()
         path = store.root / "blobs" / digest.replace(":", "/", 1)
@@ -340,7 +725,7 @@ class Handler(BaseHTTPRequestHandler):
             raise FileNotFoundError(f"blob {digest} is not in the store")
         self._send(200, body=path.read_bytes(), content_type="application/octet-stream")
 
-    def get_layer_blob(self, match: re.Match, _query: dict) -> None:
+    def get_layer_blob(self, match: re.Match[str], _query: QueryParams) -> None:
         path = self.state.store_root / "layers" / "blobs" / "sha256" / match["digest"][7:]
         with path.open("rb") as blob:
             size = os.fstat(blob.fileno()).st_size
@@ -366,42 +751,44 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
 
-    def post_close(self, match: re.Match, _query: dict) -> None:
+    def post_close(self, match: re.Match[str], _query: QueryParams) -> None:
         session_id = match["id"]
-        body = self._json_body()
-        outcome = body.get("outcome", "closed")
+        req = CloseRequest.from_mapping(self._json_body())
         with self.state.log() as log:
             self._open_session(log, session_id, allow_sealed=True)
-            log.seal(session_id, outcome=outcome, detail=body.get("detail", ""))
+            log.seal(session_id, outcome=req.outcome, detail=req.detail)
             session = log.get(session_id)
         assert session is not None
-        self._send(200, {"id": session_id, "status": session.status, "outcome": outcome})
+        self._send(200, CloseResponse(id=session_id, status=session.status, outcome=req.outcome))
 
-    def post_replay(self, match: re.Match, _query: dict) -> None:
+    def post_replay(self, match: re.Match[str], _query: QueryParams) -> None:
         session_id = match["id"]
-        body = self._json_body()
-        dry_run = bool(body.get("dry_run", True))
+        req = ReplayRequest.from_mapping(self._json_body())
         with self.state.log() as log:
             if log.get(session_id) is None:
                 raise KeyError(f"no session {session_id}")
-            report = replay(log, self.state.store(), session_id, dry_run=dry_run)
+            report = replay(log, self.state.store(), session_id, dry_run=req.dry_run)
         self._send(
             200,
-            {
-                "session": session_id,
-                "dry_run": dry_run,
-                "identical": report.identical,
-                "steps": [asdict(step) for step in report.steps],
-            },
+            ReplayResponse(
+                session=session_id,
+                dry_run=req.dry_run,
+                identical=report.identical,
+                steps=tuple(report.steps),
+            ),
         )
 
     # -- helpers -----------------------------------------------------------
-    def _open_session(self, log: SessionLog, session_id: str, allow_sealed: bool = False):
+    def _open_session(
+        self, log: SessionLog, session_id: str, allow_sealed: bool = False
+    ) -> Session:
         session = log.get(session_id)
         if session is None:
             raise KeyError(f"no session {session_id}")
         if session.closed and not allow_sealed:
-            raise Conflict(f"session {session_id} is {session.status}; close is the last word")
+            raise Conflict(
+                f"session {session_id} is {session.status.value}; close is the last word"
+            )
         return session
 
 

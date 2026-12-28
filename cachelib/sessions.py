@@ -25,15 +25,84 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
+from typing import TypedDict
 
 from .chain import PushPlan, RestorePlan, plan_push, plan_restore
 from .manifest import Key, Manifest
 from .store import FileStore
 
-OPEN = "open"
-CLOSED = "closed"
-FAILED = "failed"
+
+class SessionStatus(Enum):
+    OPEN = "open"
+    CLOSED = "closed"
+    FAILED = "failed"
+
+    @classmethod
+    def parse(cls, value: SessionStatus | str) -> SessionStatus:
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(value)
+        except ValueError as error:
+            raise ValueError(f"unknown session status {value!r}") from error
+
+
+class SessionOp(Enum):
+    RESTORE = "restore"
+    PUBLISH = "publish"
+    CLOSE = "close"
+    FAIL = "fail"
+
+    @classmethod
+    def parse(cls, value: SessionOp | str) -> SessionOp | None:
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(value)
+        except ValueError:
+            return None
+
+
+class EventOutcome(Enum):
+    OK = "ok"
+    MISS = "miss"
+    CLOSED = "closed"
+    FAILED = "failed"
+
+
+OPEN = SessionStatus.OPEN
+CLOSED = SessionStatus.CLOSED
+FAILED = SessionStatus.FAILED
+
+# Operations the logger understands. Anything else is stored and reported, but
+# replay marks it as not replayable rather than guessing.
+RESTORE = SessionOp.RESTORE
+PUBLISH = SessionOp.PUBLISH
+CLOSE = SessionOp.CLOSE
+FAIL = SessionOp.FAIL
+
+
+class SessionEventWire(TypedDict):
+    ordinal: int
+    op: str
+    seq: int | None
+    digest: str | None
+    bytes: int | None
+    outcome: str
+    detail: str
+    at: str
+
+
+class ReplayStepWire(TypedDict):
+    ordinal: int
+    op: str
+    recorded: str
+    replayed: str
+    matches: bool
+    note: str
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS session (
@@ -63,13 +132,6 @@ CREATE TABLE IF NOT EXISTS event (
 CREATE INDEX IF NOT EXISTS event_session ON event (session_id, ordinal);
 """
 
-# Operations the logger understands. Anything else is stored and reported, but
-# replay marks it as not replayable rather than guessing.
-RESTORE = "restore"
-PUBLISH = "publish"
-CLOSE = "close"
-FAIL = "fail"
-
 
 def now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -85,7 +147,31 @@ def restore_signature(plan: RestorePlan) -> str:
 def publish_signature(plan: PushPlan) -> str:
     """What a publish decided, in one comparable string."""
     parent = plan.parent.digest if plan.parent else "-"
-    return f"{plan.kind} s{plan.seq:06d} parent={parent}"
+    return f"{plan.kind.value} s{plan.seq:06d} parent={parent}"
+
+
+@dataclass(frozen=True)
+class SessionEvent:
+    ordinal: int
+    op: SessionOp | str
+    seq: int | None
+    digest: str | None
+    bytes: int | None
+    outcome: str
+    detail: str
+    at: str
+
+    def to_wire(self) -> SessionEventWire:
+        return {
+            "ordinal": self.ordinal,
+            "op": self.op.value if isinstance(self.op, SessionOp) else self.op,
+            "seq": self.seq,
+            "digest": self.digest,
+            "bytes": self.bytes,
+            "outcome": self.outcome,
+            "detail": self.detail,
+            "at": self.at,
+        }
 
 
 @dataclass(frozen=True)
@@ -98,7 +184,7 @@ class Session:
     run_id: str
     job: str
     started_at: str
-    status: str
+    status: SessionStatus
 
     @property
     def closed(self) -> bool:
@@ -161,30 +247,33 @@ class SessionLog:
     def append(
         self,
         session_id: str,
-        op: str,
+        op: SessionOp | str,
         *,
         seq: int | None = None,
         digest: str | None = None,
         size: int | None = None,
-        outcome: str = "ok",
+        outcome: EventOutcome | str = EventOutcome.OK,
         detail: str = "",
     ) -> int:
         """Append one event; returns its ordinal. Never updates an earlier row."""
         ordinal = self._next_ordinal(session_id)
+        op_wire = op.value if isinstance(op, SessionOp) else op
+        outcome_wire = outcome.value if isinstance(outcome, EventOutcome) else outcome
         self._db.execute(
             "INSERT INTO event (session_id, ordinal, op, seq, digest, bytes, outcome, "
             "detail, at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (session_id, ordinal, op, seq, digest, size, outcome, detail, now()),
+            (session_id, ordinal, op_wire, seq, digest, size, outcome_wire, detail, now()),
         )
         return ordinal
 
-    def seal(self, session_id: str, outcome: str = CLOSED, detail: str = "") -> int:
+    def seal(self, session_id: str, outcome: SessionStatus = CLOSED, detail: str = "") -> int:
         """Close a session. Sealing twice appends a second event and changes nothing."""
         session = self.get(session_id)
         if session is None:
             raise KeyError(f"no session {session_id}")
-        op = FAIL if outcome == FAILED else CLOSE
-        return self.append(session_id, op, outcome=outcome, detail=detail)
+        resolved = SessionStatus.parse(outcome)
+        op = FAIL if resolved is FAILED else CLOSE
+        return self.append(session_id, op, outcome=resolved.value, detail=detail)
 
     # -- reads -------------------------------------------------------------
     def _next_ordinal(self, session_id: str) -> int:
@@ -194,13 +283,29 @@ class SessionLog:
         ).fetchone()
         return int(row["top"]) + 1
 
-    def events(self, session_id: str) -> list[dict]:
+    def events(self, session_id: str) -> list[SessionEvent]:
         rows = self._db.execute(
             "SELECT ordinal, op, seq, digest, bytes, outcome, detail, at FROM event "
             "WHERE session_id = ? ORDER BY ordinal",
             (session_id,),
         ).fetchall()
-        return [dict(row) for row in rows]
+        events: list[SessionEvent] = []
+        for row in rows:
+            raw_op = str(row["op"])
+            parsed_op = SessionOp.parse(raw_op)
+            events.append(
+                SessionEvent(
+                    ordinal=int(row["ordinal"]),
+                    op=parsed_op if parsed_op is not None else raw_op,
+                    seq=row["seq"],
+                    digest=row["digest"],
+                    bytes=row["bytes"],
+                    outcome=str(row["outcome"]),
+                    detail=str(row["detail"]),
+                    at=str(row["at"]),
+                )
+            )
+        return events
 
     def get(self, session_id: str) -> Session | None:
         row = self._db.execute("SELECT * FROM session WHERE id = ?", (session_id,)).fetchone()
@@ -230,15 +335,15 @@ class SessionLog:
             ).fetchall()
         return [s for s in (self.get(row["id"]) for row in rows) if s is not None]
 
-    def _status(self, session_id: str) -> str:
+    def _status(self, session_id: str) -> SessionStatus:
         row = self._db.execute(
             "SELECT op FROM event WHERE session_id = ? AND op IN (?, ?) "
             "ORDER BY ordinal DESC LIMIT 1",
-            (session_id, CLOSE, FAIL),
+            (session_id, CLOSE.value, FAIL.value),
         ).fetchone()
         if row is None:
             return OPEN
-        return CLOSED if row["op"] == CLOSE else FAILED
+        return CLOSED if row["op"] == CLOSE.value else FAILED
 
 
 # -- replay ----------------------------------------------------------------
@@ -247,11 +352,21 @@ class SessionLog:
 @dataclass(frozen=True)
 class ReplayStep:
     ordinal: int
-    op: str
+    op: SessionOp | str
     recorded: str
     replayed: str
     matches: bool
     note: str
+
+    def to_wire(self) -> ReplayStepWire:
+        return {
+            "ordinal": self.ordinal,
+            "op": self.op.value if isinstance(self.op, SessionOp) else self.op,
+            "recorded": self.recorded,
+            "replayed": self.replayed,
+            "matches": self.matches,
+            "note": self.note,
+        }
 
 
 @dataclass(frozen=True)
@@ -289,16 +404,17 @@ def replay(
     # own first publish, plus whatever the session published as we walk. Without
     # this, replaying a session that started empty and then published would
     # "diverge" on its own opening miss.
+    session_events = log.events(session_id)
     recorded_publishes = [
-        e["seq"] for e in log.events(session_id) if e["op"] == PUBLISH and e["seq"] is not None
+        event.seq for event in session_events if event.op is PUBLISH and event.seq is not None
     ]
     first = min(recorded_publishes) if recorded_publishes else None
     view = [m for m in entries if first is None or m.seq < first]
     steps: list[ReplayStep] = []
-    for event in log.events(session_id):
-        op = event["op"]
-        recorded = event["detail"]
-        if op == RESTORE:
+    for event in session_events:
+        op = event.op
+        recorded = event.detail
+        if op is RESTORE:
             plan = plan_restore(view, session.identity)
             replayed = restore_signature(plan)
             note = "recomputed"
@@ -307,30 +423,30 @@ def replay(
                     for index, layer in enumerate(plan.layers):
                         store.get_blob(layer, Path(tmp) / f"layer-{index}")
                 note = f"recomputed and read {len(plan.layers)} layer(s)"
-        elif op == PUBLISH:
+        elif op is PUBLISH:
             plan = plan_push(view, session.key, session.identity)
             replayed = publish_signature(plan)
             note = "recomputed" if dry_run else "recomputed (publish not re-executed)"
-            published = by_seq.get(event["seq"] or -1)
+            published = by_seq.get(event.seq or -1)
             if published is not None:
                 view.append(published)
             else:
                 note += "; the entry this session published is no longer in the store"
         else:
             steps.append(
-                ReplayStep(event["ordinal"], op, recorded, "", True, "not replayable by design")
+                ReplayStep(event.ordinal, op, recorded, "", True, "not replayable by design")
             )
             continue
-        steps.append(
-            ReplayStep(event["ordinal"], op, recorded, replayed, recorded == replayed, note)
-        )
+        steps.append(ReplayStep(event.ordinal, op, recorded, replayed, recorded == replayed, note))
     return ReplayReport(session_id, dry_run, steps)
 
 
 def record_restore(log: SessionLog, session_id: str, plan: RestorePlan) -> int:
     """Log what a restore decided, so replay has something to re-derive."""
     if not plan.hit:
-        return log.append(session_id, RESTORE, outcome="miss", detail=restore_signature(plan))
+        return log.append(
+            session_id, RESTORE, outcome=EventOutcome.MISS, detail=restore_signature(plan)
+        )
     tip = plan.tip
     return log.append(
         session_id,
@@ -355,15 +471,23 @@ def record_publish(
 
 
 __all__ = [
+    "CLOSE",
     "CLOSED",
+    "FAIL",
     "FAILED",
     "OPEN",
     "PUBLISH",
     "RESTORE",
+    "EventOutcome",
     "ReplayReport",
     "ReplayStep",
+    "ReplayStepWire",
     "Session",
+    "SessionEvent",
+    "SessionEventWire",
     "SessionLog",
+    "SessionOp",
+    "SessionStatus",
     "publish_signature",
     "record_publish",
     "record_restore",

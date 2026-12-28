@@ -9,6 +9,7 @@ from cachelib.manifest import (
     DELTA,
     FULL,
     Key,
+    LayerKind,
     Manifest,
     ManifestError,
     chain_of,
@@ -28,7 +29,7 @@ def dig(char: str) -> str:
 
 def manifest(
     seq: int,
-    kind: str = FULL,
+    kind: LayerKind = FULL,
     identity: str = "id",
     digest: str | None = None,
     parent: str | None = None,

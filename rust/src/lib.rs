@@ -133,6 +133,16 @@ impl Kind {
             Kind::Delta => "delta",
         }
     }
+
+    pub fn parse(value: &str) -> Result<Self, ManifestError> {
+        match value {
+            "full" => Ok(Kind::Full),
+            "delta" => Ok(Kind::Delta),
+            other => Err(ManifestError(format!(
+                "kind must be \"full\" or \"delta\", got {other:?}"
+            ))),
+        }
+    }
 }
 
 /// `s000042` for 42: zero-padded so names sort in publish order.
@@ -185,12 +195,15 @@ struct ManifestWire {
     schema: u32,
 }
 
+pub const DEFAULT_TOOL: &str = "cachectl";
+pub const DEFAULT_SCHEMA: u32 = 1;
+
 fn default_tool() -> String {
-    "cachectl".to_string()
+    DEFAULT_TOOL.to_string()
 }
 
 fn default_schema() -> u32 {
-    1
+    DEFAULT_SCHEMA
 }
 
 /// One layer: a full tree, or a delta from `parent`.
@@ -216,12 +229,7 @@ pub struct Manifest {
 impl Manifest {
     /// Parse one stored manifest and refuse anything that cannot be restored.
     pub fn from_wire(key: Key, json: &str) -> Result<Self, ManifestError> {
-        let value: serde_json::Value = serde_json::from_str(json)?;
-        Self::from_value(key, value)
-    }
-
-    pub fn from_value(key: Key, value: serde_json::Value) -> Result<Self, ManifestError> {
-        let wire: ManifestWire = serde_json::from_value(value)?;
+        let wire: ManifestWire = serde_json::from_str(json)?;
         let manifest = Manifest {
             key,
             seq: wire.seq,
@@ -238,8 +246,13 @@ impl Manifest {
             tool: wire.tool,
             schema: wire.schema,
         };
-        manifest.validate()?;
-        Ok(manifest)
+        manifest.validated()
+    }
+
+    /// Validate a constructed manifest and return it if restorable.
+    pub fn validated(self) -> Result<Self, ManifestError> {
+        self.validate()?;
+        Ok(self)
     }
 
     pub fn validate(&self) -> Result<(), ManifestError> {

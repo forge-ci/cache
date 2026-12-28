@@ -128,7 +128,7 @@ class ParityTest(unittest.TestCase):
 
         store = FileStore(self.store_dir)
         [manifest] = store.entries(KEY)
-        self.assertEqual(manifest.digest, published["digest"])
+        self.assertEqual(manifest.digest, published.digest)
         self.assertEqual(manifest.bytes, self.layer.stat().st_size)
         self.assertTrue((self.store_dir / "blobs" / manifest.digest.replace(":", "/", 1)).exists())
 

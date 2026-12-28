@@ -27,7 +27,7 @@ def key_of(doc: dict) -> Key:
 
 
 def manifests_of(key: Key, case: dict) -> list[Manifest]:
-    return [Manifest(key=key, **entry) for entry in case["manifests"]]
+    return [Manifest.from_mapping(key, entry) for entry in case["manifests"]]
 
 
 class CorpusTest(unittest.TestCase):
@@ -50,7 +50,7 @@ class CorpusTest(unittest.TestCase):
             with self.subTest(case=case["name"]):
                 plan = plan_push(manifests, self.key, push["identity"])
                 expect = push["expect"]
-                self.assertEqual(plan.kind, expect["kind"])
+                self.assertEqual(plan.kind.value, expect["kind"])
                 self.assertEqual(plan.seq, expect["seq"])
                 if expect["parent"] is None:
                     self.assertIsNone(plan.parent)
