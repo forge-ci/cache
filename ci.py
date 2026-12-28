@@ -7,8 +7,8 @@
 
 Lanes:
     test       the manifest/chain/store/server suites (no network, no btrfs needed)
-    lint       ruff check (with I), ruff format --check, and basedpyright (GATE-020)
-    rust-lint  rustfmt + clippy via soldr lint (fallback to cargo when soldr is absent)
+    lint       Python lint exclusively via `soldr lint python --check` + `zccache fp`
+    rust-lint  Rust fmt + clippy exclusively via `soldr lint rust --check` + `zccache fp`
     rust       the Rust crate plus the shared conformance corpus
     all        every lane (the default)
 """
@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-PYTHON_TARGETS = ["cachelib", "cachectl.py", "cache_server.py", "ci.py", "tests"]
+CACHE_DIR = ROOT / ".cache"
 
 
 def run(command: list[str], env: dict[str, str] | None = None, cwd: Path | None = None) -> int:
@@ -35,82 +35,94 @@ def run(command: list[str], env: dict[str, str] | None = None, cwd: Path | None 
     ).returncode
 
 
+def run_soldr_lint_cached(
+    cache_name: str,
+    soldr_args: list[str],
+    *,
+    cwd: Path,
+    fp_root: Path,
+    extensions: list[str],
+    excludes: list[str],
+) -> int:
+    """Run `soldr lint ...` with client-side `zccache fp` fingerprint caching."""
+    if not shutil.which("soldr"):
+        print("soldr is required for all linting (forge-ci/ci.yml#775)", file=sys.stderr)
+        return 1
+
+    no_cache = os.environ.get("SOLDR_LINT_NO_CACHE") == "1"
+    use_fp = not no_cache and shutil.which("zccache") is not None
+    cache_file = CACHE_DIR / cache_name
+
+    if use_fp:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        fp_check = [
+            "zccache",
+            "fp",
+            "--cache-file",
+            str(cache_file),
+            "check",
+            "--root",
+            str(fp_root),
+        ]
+        for ext in extensions:
+            fp_check.extend(["--ext", ext])
+        for excl in excludes:
+            fp_check.extend(["--exclude", excl])
+        fp_res = subprocess.run(fp_check, cwd=ROOT, check=False)
+        if fp_res.returncode == 1:
+            return 0
+
+    code = run(["soldr", "lint", *soldr_args], cwd=cwd)
+
+    if use_fp:
+        mark = "mark-success" if code == 0 else "mark-failure"
+        subprocess.run(
+            ["zccache", "fp", "--cache-file", str(cache_file), mark],
+            cwd=ROOT,
+            check=False,
+        )
+
+    return code
+
+
 def gate_test() -> int:
     return run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."])
 
 
 def gate_lint() -> int:
-    code = run(
-        [
-            "uv",
-            "run",
-            "--no-project",
-            "--with",
-            "ruff",
-            "ruff",
-            "check",
-            *PYTHON_TARGETS,
-        ]
-    )
-    if code != 0:
-        return code
-    code = run(
-        [
-            "uv",
-            "run",
-            "--no-project",
-            "--with",
-            "ruff",
-            "ruff",
-            "format",
-            "--check",
-            *PYTHON_TARGETS,
-        ]
-    )
-    if code != 0:
-        return code
-    return run(
-        [
-            "uv",
-            "run",
-            "--no-project",
-            "--with",
-            "basedpyright",
-            "basedpyright",
-        ]
+    """Python lint exclusively via `soldr lint python --check` + `zccache fp`."""
+    return run_soldr_lint_cached(
+        "soldr-lint-python.json",
+        ["python", "--check"],
+        cwd=ROOT,
+        fp_root=ROOT,
+        extensions=["py", "pyi", "toml"],
+        excludes=[
+            ".cache",
+            ".cachectl",
+            ".git",
+            ".pytest_cache",
+            ".ruff_cache",
+            "__pycache__",
+            "rust",
+        ],
     )
 
 
 def gate_rust_lint() -> int:
-    """Rust formatting and Clippy lint via `soldr lint` (fallback to cargo)."""
+    """Rust formatting and Clippy lint exclusively via `soldr lint rust --check` + `zccache fp`."""
     manifest = ROOT / "rust" / "Cargo.toml"
     if not manifest.exists():
         print("no rust/ crate; skipping", file=sys.stderr)
         return 0
-    if shutil.which("soldr"):
-        return run(["soldr", "lint", "rust", "--check"], cwd=ROOT / "rust")
-    if shutil.which("cargo"):
-        code = run(
-            ["cargo", "fmt", "--manifest-path", str(manifest), "--check"],
-            cwd=ROOT / "rust",
-        )
-        if code != 0:
-            return code
-        return run(
-            [
-                "cargo",
-                "clippy",
-                "--manifest-path",
-                str(manifest),
-                "--all-targets",
-                "--",
-                "-D",
-                "warnings",
-            ],
-            cwd=ROOT / "rust",
-        )
-    print("no soldr or cargo available; skipping rust-lint", file=sys.stderr)
-    return 0
+    return run_soldr_lint_cached(
+        "soldr-lint-rust.json",
+        ["rust", "--check"],
+        cwd=ROOT / "rust",
+        fp_root=ROOT / "rust",
+        extensions=["rs", "toml", "lock"],
+        excludes=[".cache", ".git", "target"],
+    )
 
 
 def gate_rust() -> int:
@@ -142,7 +154,11 @@ GATES = {
 
 
 def main(argv: list[str]) -> int:
-    requested = argv[1:] or ["all"]
+    args = argv[1:]
+    if "--no-cache" in args:
+        os.environ["SOLDR_LINT_NO_CACHE"] = "1"
+        args = [arg for arg in args if arg != "--no-cache"]
+    requested = args or ["all"]
     lanes = list(GATES) if requested == ["all"] else requested
     failed: list[str] = []
     for lane in lanes:

@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
+.cache/
 .cachectl/
+.ruff_cache/
 rust/target/
 Cargo.lock

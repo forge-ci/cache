@@ -81,7 +81,13 @@ jobs:
           python-version: "3.14"
           enable-cache: true
 
-      - name: Python lint (GATE-020) 🐍
+      - name: Set up Soldr 🦀
+        uses: forge-ci/setup-soldr@v0
+        with:
+          cache: false
+          prebuild-deps: none
+
+      - name: Python lint (soldr lint) 🐍
         run: uv run --python 3.14 ./ci.py lint
 
   rust-lint:
