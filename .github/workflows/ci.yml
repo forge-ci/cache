@@ -28,7 +28,8 @@ jobs:
     outputs:
       attested: ${{ steps.verify.outputs.attested }}
       trusted: ${{ steps.verify.outputs.trusted }}
-      skip_lint: ${{ steps.verify.outputs.skip_lint }}
+      skip_python-lint: ${{ steps.verify.outputs['skip_python-lint'] }}
+      skip_rust-lint: ${{ steps.verify.outputs['skip_rust-lint'] }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,11 +66,11 @@ jobs:
           fallback: ubuntu-24.04
           lease-job: ci
 
-  lint:
-    name: lint (rust + python)
-    needs: [verify, select-pool]
-    if: ${{ !cancelled() && needs.verify.outputs.skip_lint != 'true' }}
-    runs-on: ${{ fromJSON(needs.select-pool.outputs.runs-on) }}
+  python-lint:
+    name: lint (python)
+    needs: [verify]
+    if: ${{ !cancelled() && needs.verify.outputs['skip_python-lint'] != 'true' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -82,6 +83,21 @@ jobs:
 
       - name: Python lint (GATE-020) 🐍
         run: uv run --python 3.14 ./ci.py lint
+
+  rust-lint:
+    name: lint (rust)
+    needs: [verify, select-pool]
+    if: ${{ !cancelled() && needs.verify.outputs['skip_rust-lint'] != 'true' }}
+    runs-on: ${{ fromJSON(needs.select-pool.outputs.runs-on) }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv 🐍
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+          enable-cache: true
 
       - name: Set up Soldr & Rust 🦀
         uses: forge-ci/setup-soldr@v0
@@ -121,7 +137,7 @@ jobs:
         env:
           CACHECTL_TEST_REGISTRY: 127.0.0.1:5000
           CACHECTL_TEST_REGISTRY_SCHEME: http
-        run: soldr cargo test --manifest-path rust/Cargo.toml --test registry
+        run: soldr cargo test --manifest-path rust/Cargo.toml --test registry -- --quiet
 
       - name: OCI round trip 🗄️
         env:
@@ -151,15 +167,10 @@ jobs:
           uv run --python 3.14 cachectl.py plan "${common[@]}" --identity ci-probe | tee /tmp/plan.txt
           grep -qE 'restore: hit: s[0-9]{6} via 2 layer\(s\)' /tmp/plan.txt
 
-  gate:
-    name: gate (${{ matrix.lane }})
-    needs: [select-pool]
-    runs-on: ${{ fromJSON(needs.select-pool.outputs.runs-on) }}
+  gate-test:
+    name: gate (test)
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        lane: [test, rust]
     steps:
       - uses: actions/checkout@v4
 
@@ -169,11 +180,25 @@ jobs:
           python-version: "3.14"
           enable-cache: true
 
-      # The rust lane needs a toolchain; the test lane does not (and
-      # `ci.py` skips the rust interop tests when no soldr/cargo is present).
+      - name: Gate test
+        run: uv run --python 3.14 ./ci.py test
+
+  gate-rust:
+    name: gate (rust)
+    needs: [select-pool]
+    runs-on: ${{ fromJSON(needs.select-pool.outputs.runs-on) }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv 🐍
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14"
+          enable-cache: true
+
       - name: Set up Soldr & Rust 🦀
-        if: matrix.lane == 'rust'
         uses: forge-ci/setup-soldr@v0
 
-      - name: Gate ${{ matrix.lane }}
-        run: uv run --python 3.14 ./ci.py ${{ matrix.lane }}
+      - name: Gate rust
+        run: uv run --python 3.14 ./ci.py rust

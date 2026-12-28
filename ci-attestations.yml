@@ -19,8 +19,9 @@ gates:
   python/all/ruff-format: {lane: py-static}
 
 jobs:
-  ci.yml:lint:
-    - rust/all/lint
+  ci.yml:python-lint:
     - python/all/basedpyright
     - python/all/ruff-check
     - python/all/ruff-format
+  ci.yml:rust-lint:
+    - rust/all/lint

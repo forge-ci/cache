@@ -125,7 +125,10 @@ def gate_rust() -> int:
         return 0
     for driver in (["soldr", "cargo"], ["cargo"]):
         if shutil.which(driver[0]):
-            return run([*driver, "test", "--manifest-path", str(manifest)], cwd=ROOT / "rust")
+            return run(
+                [*driver, "test", "--manifest-path", str(manifest), "--", "--quiet"],
+                cwd=ROOT / "rust",
+            )
     print("no cargo available; skipping the rust lane", file=sys.stderr)
     return 0
 
