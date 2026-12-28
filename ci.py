@@ -7,7 +7,7 @@
 
 Lanes:
     test       the manifest/chain/store/server suites (no network, no btrfs needed)
-    lint       Python lint exclusively via `soldr lint python --check` + `zccache fp`
+    lint       Python lint via `ruff check`, `ruff format --check`, and `pyrighter` + `zccache fp`
     rust-lint  Rust fmt + clippy exclusively via `soldr lint rust --check` + `zccache fp`
     rust       the Rust crate plus the shared conformance corpus
     all        every lane (the default)
@@ -25,6 +25,11 @@ from cachelib._env import EnvKey, child_env, get_env_flag, set_env
 
 ROOT = Path(__file__).resolve().parent
 CACHE_DIR = ROOT / ".cache"
+RUFF_SPEC = "ruff==0.15.18"
+PYRIGHTER_WHL = (
+    "https://github.com/forge-ci/pyrighter/releases/download/v0.3.0/"
+    "pyrighter-0.3.0-py3-none-any.whl"
+)
 
 
 def run(
@@ -99,23 +104,83 @@ def gate_test() -> int:
 
 
 def gate_lint() -> int:
-    """Python lint exclusively via `soldr lint python --check` + `zccache fp`."""
-    return run_soldr_lint_cached(
-        "soldr-lint-python.json",
-        ["python", "--check"],
-        cwd=ROOT,
-        fp_root=ROOT,
-        extensions=["py", "pyi", "toml"],
-        excludes=[
+    """Python lint via `ruff check`, `ruff format --check`, and `pyrighter --baselinemode lock`."""
+    if not shutil.which("uv"):
+        print("uv is required for Python linting", file=sys.stderr)
+        return 1
+
+    no_cache = get_env_flag(EnvKey.SOLDR_LINT_NO_CACHE)
+    use_fp = not no_cache and shutil.which("zccache") is not None
+    cache_file = CACHE_DIR / "python-lint.json"
+
+    if use_fp:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        fp_check = [
+            "zccache",
+            "fp",
+            "--cache-file",
+            str(cache_file),
+            "check",
+            "--root",
+            str(ROOT),
+            "--ext",
+            "py",
+            "--ext",
+            "pyi",
+            "--ext",
+            "toml",
+            "--ext",
+            "json",
+            "--exclude",
             ".cache",
+            "--exclude",
             ".cachectl",
+            "--exclude",
             ".git",
+            "--exclude",
             ".pytest_cache",
+            "--exclude",
             ".ruff_cache",
+            "--exclude",
             "__pycache__",
+            "--exclude",
             "rust",
+        ]
+        fp_res = subprocess.run(fp_check, cwd=ROOT, check=False)
+        if fp_res.returncode == 1:
+            return 0
+
+    commands = [
+        ["uv", "run", "--no-project", "--with", RUFF_SPEC, "ruff", "check", "."],
+        ["uv", "run", "--no-project", "--with", RUFF_SPEC, "ruff", "format", "--check", "."],
+        [
+            "uv",
+            "run",
+            "--no-project",
+            "--python",
+            "3.14",
+            "--with",
+            PYRIGHTER_WHL,
+            "pyrighter",
+            "--baselinemode",
+            "lock",
         ],
-    )
+    ]
+    code = 0
+    for cmd in commands:
+        code = run(cmd, cwd=ROOT)
+        if code != 0:
+            break
+
+    if use_fp:
+        mark = "mark-success" if code == 0 else "mark-failure"
+        subprocess.run(
+            ["zccache", "fp", "--cache-file", str(cache_file), mark],
+            cwd=ROOT,
+            check=False,
+        )
+
+    return code
 
 
 def gate_rust_lint() -> int:
