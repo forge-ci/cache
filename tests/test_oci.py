@@ -14,8 +14,8 @@ import unittest
 import uuid
 from pathlib import Path
 
-from cachelib.manifest import FULL, Key, Manifest, ManifestError
-from cachelib.store import OciStore, Registry, digest_of
+from cachelib.manifest import DELTA, FULL, Key, Manifest, ManifestError
+from cachelib.store import OciStore, Registry, RegistryScheme, digest_of
 
 ENDPOINT = os.environ.get("CACHECTL_TEST_REGISTRY", "")
 SCHEME = os.environ.get("CACHECTL_TEST_REGISTRY_SCHEME", "http")
@@ -23,7 +23,7 @@ SCHEME = os.environ.get("CACHECTL_TEST_REGISTRY_SCHEME", "http")
 
 def registry() -> Registry:
     host = ENDPOINT or "127.0.0.1:5001"
-    return Registry(host=host, namespace="", token="", scheme=SCHEME)
+    return Registry(host=host, namespace="", token="", scheme=RegistryScheme.parse(SCHEME))
 
 
 @unittest.skipUnless(ENDPOINT, "set CACHECTL_TEST_REGISTRY=host:port to run against a registry")
@@ -46,7 +46,7 @@ class OciRoundTripTest(unittest.TestCase):
             key=self.key,
             seq=seq,
             identity="fc-1-linux-x64-debug-1.98.1",
-            kind=FULL if parent is None else "delta",
+            kind=FULL if parent is None else DELTA,
             parent=parent.digest if parent else None,
             digest=digest_of(self.payload),
             bytes=self.payload.stat().st_size,
@@ -77,7 +77,7 @@ class OciRoundTripTest(unittest.TestCase):
         entries = self.store.entries()
         self.assertEqual([m.seq for m in entries], [1, 2])
         self.assertEqual(entries[1].parent, first.digest)
-        self.assertEqual(entries[1].kind, "delta")
+        self.assertEqual(entries[1].kind, DELTA)
         self.assertEqual(second.parent, first.digest)
 
     def test_a_missing_blob_is_reported_as_missing(self):

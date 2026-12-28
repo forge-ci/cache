@@ -167,14 +167,14 @@ class ApplySweepTest(unittest.TestCase):
         self.assertFalse(plan.empty)
 
         report = apply_sweep(self.store, plan)
-        self.assertEqual([item["seq"] for item in report["evicted"]], [1, 2, 3])
+        self.assertEqual([item.seq for item in report.evicted], [1, 2, 3])
         self.assertEqual([m.seq for m in self.store.entries(KEY)], [4, 5])
         for evicted in plan.evict:
             self.assertFalse(
                 self.blob_path(evicted.digest).exists(),
                 f"blob {evicted.digest} should be gone",
             )
-        self.assertEqual(len(report["blobs_deleted"]), 3)
+        self.assertEqual(len(report.blobs_deleted), 3)
 
     def test_a_dry_run_deletes_nothing(self):
         self.publish(KEY, chain_entries([1, 2, 3], bases={1}))
@@ -182,7 +182,7 @@ class ApplySweepTest(unittest.TestCase):
         before = [m.seq for m in self.store.entries(KEY)]
         report = apply_sweep(self.store, plan, dry_run=True)
         self.assertEqual([m.seq for m in self.store.entries(KEY)], before)
-        self.assertEqual(report["blobs_deleted"], [])
+        self.assertEqual(report.blobs_deleted, ())
 
     def test_a_blob_shared_with_another_key_is_never_deleted(self):
         published = self.publish(KEY, chain_entries([1, 2], bases={1}))
@@ -248,7 +248,7 @@ class SweepAllTest(unittest.TestCase):
         self.publish(OTHER, [3], {3})
         reports = sweep_all(self.store, keep=1, dry_run=True)
         self.assertTrue(reports, "a dry run still reports the keys it would touch")
-        self.assertEqual({report["key"] for report in reports}, {KEY.prefix, OTHER.prefix})
+        self.assertEqual({report.key for report in reports}, {KEY.prefix, OTHER.prefix})
 
     def test_sweep_all_defaults_to_dry_and_deletes_nothing(self):
         self.publish(KEY, [1, 2], {1})
@@ -266,7 +266,7 @@ class SweepAllTest(unittest.TestCase):
         self.publish(KEY, [1], {1})
         reports = sweep_all(self.store, keep=5, dry_run=True)
         self.assertEqual(len(reports), 1)
-        self.assertEqual(reports[0]["evicted"], [])
+        self.assertEqual(reports[0].evicted, ())
 
     def test_an_empty_store_reports_nothing(self):
         self.assertEqual(sweep_all(self.store, keep=2), [])
@@ -311,7 +311,7 @@ class SchedulerTest(unittest.TestCase):
         reports = scheduler.run_once()
         self.assertEqual(scheduler.runs, 1)
         self.assertEqual([m.seq for m in self.store.entries(KEY)], [3])
-        self.assertEqual(sum(len(report["evicted"]) for report in reports), 2)
+        self.assertEqual(sum(len(report.evicted) for report in reports), 2)
         self.assertIn("2 entr", self.logs[0])
 
     def test_run_once_honours_dry_run(self):

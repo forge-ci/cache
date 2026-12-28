@@ -26,6 +26,7 @@ import sys
 import tarfile
 import tempfile
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 
 from cachelib import (
@@ -34,6 +35,7 @@ from cachelib import (
     ManifestError,
     OciStore,
     Registry,
+    RegistryScheme,
     Snapshotter,
     digest_of,
     plan_push,
@@ -42,6 +44,21 @@ from cachelib import (
 from cachelib.chain import describe
 from cachelib.publish import publish_layer
 from cachelib.retention import SweepPlan, apply_sweep, plan_sweep, sweep_all  # noqa: F401
+
+
+class ApplyMode(Enum):
+    TAR = "tar"
+    BTRFS = "btrfs"
+    NONE = "none"
+
+
+class CommandName(Enum):
+    PLAN = "plan"
+    PUSH = "push"
+    PULL = "pull"
+    LIST = "list"
+    PRUNE = "prune"
+    PACK = "pack"
 
 
 def key_from(args: argparse.Namespace) -> Key:
@@ -54,11 +71,12 @@ def store_from(args: argparse.Namespace, key: Key | None):
     if args.store == "oci":
         if key is None:
             raise SystemExit("--store oci needs one key; --all works on a directory store")
+        raw_scheme = getattr(args, "registry_scheme", RegistryScheme.HTTPS.value)
         return OciStore(
             Registry(
                 host=args.registry,
                 namespace=args.namespace,
-                scheme=getattr(args, "registry_scheme", "https"),
+                scheme=RegistryScheme.parse(raw_scheme),
             ),
             key,
         )
@@ -116,7 +134,7 @@ def command_plan(args: argparse.Namespace) -> int:
     store = store_from(args, key)
     entries = store.entries(key)
     push = plan_push(entries, key, args.identity)
-    print(f"publish: {push.kind} s{push.seq:06d} ({push.reason})")
+    print(f"publish: {push.kind.value} s{push.seq:06d} ({push.reason})")
     if push.parent is not None:
         print(f"parent: {push.parent.digest}")
     restore = plan_restore(entries, args.identity)
@@ -140,7 +158,7 @@ def command_push(args: argparse.Namespace) -> int:
     except FileNotFoundError as error:
         raise SystemExit(str(error)) from error
     print(
-        f"published {manifest.kind} s{manifest.seq:06d} {manifest.digest} "
+        f"published {manifest.kind.value} s{manifest.seq:06d} {manifest.digest} "
         f"({manifest.bytes} B) for {key.prefix} identity {args.identity}"
     )
     return 0
@@ -153,16 +171,19 @@ def command_pull(args: argparse.Namespace) -> int:
     if not plan.hit:
         print(f"miss: {plan.reason}", file=sys.stderr)
         return 3
+    apply_mode = ApplyMode(args.apply)
     destination = Path(args.dest)
     with tempfile.TemporaryDirectory() as tmp:
         for index, layer in enumerate(plan.layers):
             local = store.get_blob(layer, Path(tmp) / f"layer-{index}")
-            if args.apply == "btrfs":
+            if apply_mode is ApplyMode.BTRFS:
                 Snapshotter(destination.parent).receive(local, destination)
-            elif args.apply == "tar":
+            elif apply_mode is ApplyMode.TAR:
                 unpack(local, destination)
             else:
-                print(f"downloaded {layer.kind} s{layer.seq:06d} ({layer.bytes} B), not applied")
+                print(
+                    f"downloaded {layer.kind.value} s{layer.seq:06d} ({layer.bytes} B), not applied"
+                )
     print(f"restored {key.prefix} identity {args.identity}: {describe(plan)}")
     return 0
 
@@ -172,7 +193,7 @@ def command_list(args: argparse.Namespace) -> int:
     store = store_from(args, key)
     for manifest in store.entries(key):
         print(
-            f"s{manifest.seq:06d}  {manifest.kind:5s}  {manifest.bytes:>12d}  "
+            f"s{manifest.seq:06d}  {manifest.kind.value:5s}  {manifest.bytes:>12d}  "
             f"{manifest.identity}  {manifest.created_at}"
         )
     return 0
@@ -208,7 +229,7 @@ def command_prune(args: argparse.Namespace) -> int:
             protect={d.strip() for d in args.protect.split(",") if d.strip()},
             dry_run=args.dry_run,
         )
-        print(json.dumps(reports, indent=2))
+        print(json.dumps([report.to_wire() for report in reports], indent=2))
         return 0
     key = key_from(args)
     store = store_from(args, key)
@@ -221,7 +242,7 @@ def command_prune(args: argparse.Namespace) -> int:
         protect=protect,
     )
     report = apply_sweep(store, plan, dry_run=args.dry_run)
-    print(json.dumps(report, indent=2))
+    print(json.dumps(report.to_wire(), indent=2))
     return 0
 
 
@@ -236,8 +257,21 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     stages = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "push", "pull", "list", "prune"):
-        sub = stages.add_parser(name)
+    handlers = {
+        CommandName.PLAN: command_plan,
+        CommandName.PUSH: command_push,
+        CommandName.PULL: command_pull,
+        CommandName.LIST: command_list,
+        CommandName.PRUNE: command_prune,
+    }
+    for command in (
+        CommandName.PLAN,
+        CommandName.PUSH,
+        CommandName.PULL,
+        CommandName.LIST,
+        CommandName.PRUNE,
+    ):
+        sub = stages.add_parser(command.value)
         # Optional so `prune --all` can sweep every key; key_from enforces them
         # everywhere a single key is required.
         sub.add_argument("--repo", default=None)
@@ -248,15 +282,19 @@ def main() -> int:
         sub.add_argument("--namespace", default="forge-ci")
         # A plain-http registry is a real deployment shape (localhost, private
         # mirror); https stays the default because ghcr is.
-        sub.add_argument("--registry-scheme", default="https", choices=("https", "http"))
-        if name in ("plan", "push", "pull"):
+        sub.add_argument(
+            "--registry-scheme",
+            default=RegistryScheme.HTTPS.value,
+            choices=tuple(scheme.value for scheme in RegistryScheme),
+        )
+        if command in (CommandName.PLAN, CommandName.PUSH, CommandName.PULL):
             sub.add_argument("--identity", required=True)
-        if name == "push":
+        if command is CommandName.PUSH:
             sub.add_argument("--stream", required=True)
             sub.add_argument("--ref", default="")
             sub.add_argument("--sha", default="")
             sub.add_argument("--run-id", default="")
-        if name == "prune":
+        if command is CommandName.PRUNE:
             sub.add_argument(
                 "--all",
                 dest="all_keys",
@@ -272,20 +310,18 @@ def main() -> int:
             sub.add_argument("--max-bytes", default=None, help="e.g. 500MB, 2GiB")
             sub.add_argument("--protect", default="", help="comma-separated digests to keep")
             sub.add_argument("--dry-run", action="store_true")
-        if name == "pull":
+        if command is CommandName.PULL:
             sub.add_argument("--dest", required=True)
-            sub.add_argument("--apply", choices=("tar", "btrfs", "none"), default="tar")
+            sub.add_argument(
+                "--apply",
+                choices=tuple(mode.value for mode in ApplyMode),
+                default=ApplyMode.TAR.value,
+            )
             sub.add_argument("--pin", default=None, help="restore this exact layer digest")
-        sub.set_defaults(
-            handler={
-                "plan": command_plan,
-                "push": command_push,
-                "pull": command_pull,
-                "list": command_list,
-                "prune": command_prune,
-            }[name]
-        )
-    pack_parser = stages.add_parser("pack", help="build a full tar+zstd layer from a directory")
+        sub.set_defaults(handler=handlers[command])
+    pack_parser = stages.add_parser(
+        CommandName.PACK.value, help="build a full tar+zstd layer from a directory"
+    )
     pack_parser.add_argument("--directory", required=True)
     pack_parser.add_argument("--out", required=True)
     pack_parser.set_defaults(handler=command_pack)

@@ -37,7 +37,9 @@ fn manifests_of(key: &Key, case: &Value) -> Vec<Manifest> {
         .as_array()
         .expect("manifests is an array")
         .iter()
-        .map(|entry| Manifest::from_value(key.clone(), entry.clone()).expect("fixture manifest"))
+        .map(|entry| {
+            Manifest::from_wire(key.clone(), &entry.to_string()).expect("fixture manifest")
+        })
         .collect()
 }
 
@@ -133,7 +135,7 @@ fn a_manifest_round_trips_the_python_wire_format() {
     let doc = corpus();
     let key = key_of(&doc);
     let case = &doc["cases"][1];
-    let manifest = Manifest::from_value(key.clone(), case["manifests"][0].clone()).unwrap();
+    let manifest = Manifest::from_wire(key.clone(), &case["manifests"][0].to_string()).unwrap();
 
     let json = serde_json::to_string(&manifest).unwrap();
     let reparsed = Manifest::from_wire(key, &json).unwrap();
@@ -164,22 +166,22 @@ fn validation_refuses_what_the_python_side_refuses() {
 
     // A delta with no parent.
     entry["kind"] = Value::String("delta".to_string());
-    assert!(Manifest::from_value(key.clone(), entry.clone()).is_err());
+    assert!(Manifest::from_wire(key.clone(), &entry.to_string()).is_err());
 
     // A full layer that names a parent.
     entry["kind"] = Value::String("full".to_string());
     entry["parent"] = Value::String(format!("sha256:{}", "a".repeat(64)));
-    assert!(Manifest::from_value(key.clone(), entry.clone()).is_err());
+    assert!(Manifest::from_wire(key.clone(), &entry.to_string()).is_err());
 
     // An unusable digest.
     entry["parent"] = Value::Null;
     entry["digest"] = Value::String("sha256:short".to_string());
-    assert!(Manifest::from_value(key.clone(), entry.clone()).is_err());
+    assert!(Manifest::from_wire(key.clone(), &entry.to_string()).is_err());
 
     // An empty identity is not a compatibility contract.
     entry["digest"] = Value::String(format!("sha256:{}", "b".repeat(64)));
     entry["identity"] = Value::String(String::new());
-    assert!(Manifest::from_value(key.clone(), entry).is_err());
+    assert!(Manifest::from_wire(key.clone(), &entry.to_string()).is_err());
 
     // A key with a path escape is not a prefix.
     assert!(Key::new("obs-rust/../etc", "app", "linux-x64").is_err());

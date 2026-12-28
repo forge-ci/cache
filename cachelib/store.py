@@ -23,9 +23,12 @@ import shutil
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
+from typing import TypedDict
 
-from .manifest import Entry, Key, Manifest, ManifestError, parse_seq
+from ._env import EnvKey, get_env
+from .manifest import Entry, Key, LayerKind, Manifest, ManifestError, parse_seq
 
 
 def digest_of(path: Path) -> str:
@@ -147,6 +150,92 @@ _SLUG = re.compile(r"[^a-z0-9]+")
 
 
 OCI_MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
+OCI_EMPTY_CONFIG_TYPE = "application/vnd.oci.empty.v1+json"
+
+
+class RegistryScheme(Enum):
+    HTTPS = "https"
+    HTTP = "http"
+
+    @classmethod
+    def parse(cls, value: RegistryScheme | str) -> RegistryScheme:
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(value)
+        except ValueError as error:
+            raise ValueError(f"unsupported registry scheme {value!r}") from error
+
+
+class OciDescriptorWire(TypedDict):
+    mediaType: str
+    digest: str
+    size: int
+
+
+class OciArtifactManifestWire(TypedDict):
+    schemaVersion: int
+    mediaType: str
+    artifactType: str
+    config: OciDescriptorWire
+    layers: list[OciDescriptorWire]
+    annotations: dict[str, str]
+
+
+@dataclass(frozen=True)
+class OciDescriptor:
+    media_type: str
+    digest: str
+    size: int
+
+    def to_wire(self) -> OciDescriptorWire:
+        return {
+            "mediaType": self.media_type,
+            "digest": self.digest,
+            "size": self.size,
+        }
+
+
+@dataclass(frozen=True)
+class OciAnnotations:
+    identity: str
+    kind: LayerKind
+    parent: str
+    created: str
+    ref: str
+    revision: str
+    run_id: str
+
+    def to_wire(self) -> dict[str, str]:
+        return {
+            "org.opencontainers.image.identity": self.identity,
+            "org.forge-ci.cache.kind": self.kind.value,
+            "org.forge-ci.cache.parent": self.parent,
+            "org.opencontainers.image.created": self.created,
+            "org.opencontainers.image.ref.name": self.ref,
+            "org.opencontainers.image.revision": self.revision,
+            "org.forge-ci.cache.run-id": self.run_id,
+        }
+
+
+@dataclass(frozen=True)
+class OciArtifactManifest:
+    schema_version: int
+    media_type: str
+    artifact_type: str
+    config: OciDescriptor
+    layers: tuple[OciDescriptor, ...]
+    annotations: OciAnnotations
+
+    def to_wire(self) -> OciArtifactManifestWire:
+        return {
+            "schemaVersion": self.schema_version,
+            "mediaType": self.media_type,
+            "artifactType": self.artifact_type,
+            "config": self.config.to_wire(),
+            "layers": [layer.to_wire() for layer in self.layers],
+            "annotations": self.annotations.to_wire(),
+        }
 
 
 def repository_name(key: Key, namespace: str) -> str:
@@ -168,15 +257,37 @@ class Registry:
     host: str = "ghcr.io"
     namespace: str = "forge-ci"
     token: str = ""
-    scheme: str = "https"
+    scheme: RegistryScheme = RegistryScheme.HTTPS
 
     def __post_init__(self) -> None:
+        self.scheme = RegistryScheme.parse(self.scheme)
         if not self.token:
-            self.token = os.environ.get("CACHECTL_REGISTRY_TOKEN", "")
+            self.token = get_env(EnvKey.CACHECTL_REGISTRY_TOKEN)
 
     @property
     def base(self) -> str:
-        return f"{self.scheme}://{self.host}"
+        return f"{self.scheme.value}://{self.host}"
+
+
+def _extract_tags(document: object) -> list[str]:
+    if not isinstance(document, dict):
+        return []
+    raw_tags = document.get("tags")
+    if not isinstance(raw_tags, list):
+        return []
+    return [tag for tag in raw_tags if isinstance(tag, str)]
+
+
+def _str_field(mapping: dict[object, object], name: str) -> str:
+    value = mapping.get(name)
+    return value if isinstance(value, str) else ""
+
+
+def _int_field(mapping: dict[object, object], name: str) -> int:
+    value = mapping.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value
 
 
 class OciStore:
@@ -210,37 +321,44 @@ class OciStore:
     def entries(self, key: Key | None = None) -> list[Manifest]:
         if key is not None and key != self.key:
             raise ValueError("an OciStore is bound to one key")
-        tags = self._json(f"/v2/{self.repository}/tags/list") or {}
-        names = tags.get("tags") or []
+        names = _extract_tags(self._json(f"/v2/{self.repository}/tags/list"))
         manifests = [self._manifest_from_tag(name) for name in names if _is_seq_tag(name)]
         return sorted((m for m in manifests if m is not None), key=lambda m: m.seq)
 
-    def _manifest_from_tag(self, tag: str):
+    def _manifest_from_tag(self, tag: str) -> Manifest | None:
         # Ask for the manifest media type the registry serves; `artifactType`
         # inside the document is what identifies it as a cache layer.
         document = self._json(f"/v2/{self.repository}/manifests/{tag}", accept=OCI_MANIFEST_TYPE)
-        if not document:
+        if not isinstance(document, dict):
             return None
-        annotations = document.get("annotations") or {}
-        layer = (document.get("layers") or [{}])[0]
+        raw_annotations = document.get("annotations")
+        annotations: dict[object, object] = (
+            raw_annotations if isinstance(raw_annotations, dict) else {}
+        )
+        raw_layers = document.get("layers")
+        first_layer: dict[object, object] = (
+            raw_layers[0]
+            if isinstance(raw_layers, list) and raw_layers and isinstance(raw_layers[0], dict)
+            else {}
+        )
         try:
             return Manifest(
                 key=self.key,
                 seq=parse_seq(tag),
-                identity=annotations.get("org.opencontainers.image.identity", ""),
-                kind=annotations.get("org.forge-ci.cache.kind", ""),
-                parent=annotations.get("org.forge-ci.cache.parent") or None,
-                digest=layer.get("digest", ""),
-                bytes=int(layer.get("size", 0)),
-                created_at=annotations.get("org.opencontainers.image.created", ""),
-                ref=annotations.get("org.opencontainers.image.ref.name", ""),
-                source_sha=annotations.get("org.opencontainers.image.revision", ""),
-                run_id=annotations.get("org.forge-ci.cache.run-id", ""),
+                identity=_str_field(annotations, "org.opencontainers.image.identity"),
+                kind=LayerKind.parse(_str_field(annotations, "org.forge-ci.cache.kind")),
+                parent=_str_field(annotations, "org.forge-ci.cache.parent") or None,
+                digest=_str_field(first_layer, "digest"),
+                bytes=_int_field(first_layer, "size"),
+                created_at=_str_field(annotations, "org.opencontainers.image.created"),
+                ref=_str_field(annotations, "org.opencontainers.image.ref.name"),
+                source_sha=_str_field(annotations, "org.opencontainers.image.revision"),
+                run_id=_str_field(annotations, "org.forge-ci.cache.run-id"),
             )
         except ManifestError:
             return None  # a foreign tag in our repository
 
-    def _json(self, path: str, accept: str = "application/json"):
+    def _json(self, path: str, accept: str = "application/json") -> object:
         request = urllib.request.Request(
             f"{self.registry.base}{path}",
             headers={"Accept": accept, **self._auth()},
@@ -311,33 +429,37 @@ class OciStore:
         self._upload(config_digest, config)
         # 2. the tag: an artifact manifest whose layer is the cache payload and
         #    whose annotations reconstruct the Manifest without a blob fetch.
-        document = {
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "artifactType": self.ARTIFACT_TYPE,
-            "config": {
-                "mediaType": "application/vnd.oci.empty.v1+json",
-                "digest": config_digest,
-                "size": len(config),
-            },
-            "layers": [
-                {"mediaType": self.LAYER_TYPE, "digest": manifest.digest, "size": manifest.bytes}
-            ],
-            "annotations": {
-                "org.opencontainers.image.identity": manifest.identity,
-                "org.forge-ci.cache.kind": manifest.kind,
-                "org.forge-ci.cache.parent": manifest.parent or "",
-                "org.opencontainers.image.created": manifest.created_at,
-                "org.opencontainers.image.ref.name": manifest.ref,
-                "org.opencontainers.image.revision": manifest.source_sha,
-                "org.forge-ci.cache.run-id": manifest.run_id,
-            },
-        }
+        document = OciArtifactManifest(
+            schema_version=2,
+            media_type=OCI_MANIFEST_TYPE,
+            artifact_type=self.ARTIFACT_TYPE,
+            config=OciDescriptor(
+                media_type=OCI_EMPTY_CONFIG_TYPE,
+                digest=config_digest,
+                size=len(config),
+            ),
+            layers=(
+                OciDescriptor(
+                    media_type=self.LAYER_TYPE,
+                    digest=manifest.digest,
+                    size=manifest.bytes,
+                ),
+            ),
+            annotations=OciAnnotations(
+                identity=manifest.identity,
+                kind=manifest.kind,
+                parent=manifest.parent or "",
+                created=manifest.created_at,
+                ref=manifest.ref,
+                revision=manifest.source_sha,
+                run_id=manifest.run_id,
+            ),
+        )
         # The PUT Content-Type must be a manifest media type the registry knows;
         # `artifactType` inside the document is what marks it as a cache layer.
         tag = urllib.request.Request(
             f"{self.registry.base}/v2/{self.repository}/manifests/{manifest.key.tag(manifest.seq)}",
-            data=json.dumps(document).encode(),
+            data=json.dumps(document.to_wire()).encode(),
             method="PUT",
             headers={**self._auth(), "Content-Type": OCI_MANIFEST_TYPE},
         )
@@ -393,8 +515,12 @@ def store_for(root: str | Path | None, registry: Registry | None, key: Key):
 __all__ = [
     "Entry",
     "FileStore",
+    "OciAnnotations",
+    "OciArtifactManifest",
+    "OciDescriptor",
     "OciStore",
     "Registry",
+    "RegistryScheme",
     "digest_of",
     "repository_name",
     "store_for",

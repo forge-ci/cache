@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cachelib.manifest import Key, Manifest
+from cachelib.manifest import DELTA, FULL, Key, Manifest
 from cachelib.store import FileStore, digest_of
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -104,7 +104,7 @@ class RustInteropTest(unittest.TestCase):
             key=KEY,
             seq=1,
             identity=IDENTITY,
-            kind="full",
+            kind=FULL,
             digest=digest_of(self.layer),
             bytes=self.layer.stat().st_size,
             created_at="2026-11-24T00:00:00Z",
@@ -118,7 +118,7 @@ class RustInteropTest(unittest.TestCase):
             key=KEY,
             seq=2,
             identity=IDENTITY,
-            kind="delta",
+            kind=DELTA,
             parent=first.digest,
             digest=digest_of(second_bytes),
             bytes=second_bytes.stat().st_size,
@@ -143,7 +143,7 @@ class RustInteropTest(unittest.TestCase):
             key=KEY,
             seq=1,
             identity=IDENTITY,
-            kind="full",
+            kind=FULL,
             digest=digest_of(self.layer),
             bytes=self.layer.stat().st_size,
             created_at="2026-11-24T00:00:00Z",

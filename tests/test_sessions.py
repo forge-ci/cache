@@ -9,6 +9,7 @@ from pathlib import Path
 from cachelib.chain import plan_push, plan_restore
 from cachelib.manifest import Key, Manifest
 from cachelib.sessions import (
+    CLOSE,
     CLOSED,
     FAILED,
     OPEN,
@@ -47,8 +48,8 @@ class SessionTest(unittest.TestCase):
         session = self.log.open(KEY, IDENTITY)
         for _ in range(3):
             self.log.append(session.id, RESTORE, detail="miss:none")
-        self.assertEqual([e["ordinal"] for e in self.log.events(session.id)], [1, 2, 3])
-        self.assertEqual([e["op"] for e in self.log.events(session.id)], [RESTORE] * 3)
+        self.assertEqual([e.ordinal for e in self.log.events(session.id)], [1, 2, 3])
+        self.assertEqual([e.op for e in self.log.events(session.id)], [RESTORE] * 3)
 
     def test_status_is_derived_from_events_not_stored(self):
         session = self.log.open(KEY, IDENTITY)
@@ -64,7 +65,7 @@ class SessionTest(unittest.TestCase):
         session = self.log.open(KEY, IDENTITY)
         self.log.seal(session.id)
         self.log.seal(session.id)
-        self.assertEqual([e["op"] for e in self.log.events(session.id)], ["close", "close"])
+        self.assertEqual([e.op for e in self.log.events(session.id)], [CLOSE, CLOSE])
         sealed = self.log.get(session.id)
         assert sealed is not None
         self.assertEqual(sealed.status, CLOSED)
@@ -107,7 +108,7 @@ class SessionTest(unittest.TestCase):
         self.log.close_connection()
         reopened = SessionLog(self.root / "sqlite.db")
         try:
-            self.assertEqual([e["detail"] for e in reopened.events(session.id)], ["miss:none"])
+            self.assertEqual([e.detail for e in reopened.events(session.id)], ["miss:none"])
         finally:
             reopened.close_connection()
         self.log = SessionLog(self.root / "sqlite.db")
@@ -161,12 +162,12 @@ class ReplayTest(unittest.TestCase):
         self.log.seal(session.id)
 
         events = self.log.events(session.id)
-        self.assertEqual(events[0]["outcome"], "miss")
-        self.assertTrue(events[2]["detail"].startswith("s000001:"))
+        self.assertEqual(events[0].outcome, "miss")
+        self.assertTrue(events[2].detail.startswith("s000001:"))
 
         report = replay(self.log, self.store, session.id)
         self.assertTrue(report.identical, [s for s in report.divergent])
-        self.assertEqual([s.op for s in report.steps], [RESTORE, PUBLISH, RESTORE, "close"])
+        self.assertEqual([s.op for s in report.steps], [RESTORE, PUBLISH, RESTORE, CLOSE])
 
     def test_a_live_replay_also_reads_the_layers_it_would_apply(self):
         session = self.log.open(KEY, IDENTITY)

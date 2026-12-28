@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cachelib.manifest import DELTA, FULL, Key, Manifest, ManifestError
+from cachelib.manifest import DELTA, FULL, Key, LayerKind, Manifest, ManifestError
 from cachelib.store import FileStore, digest_of, repository_name
 
 KEY = Key("obs-rust/obs-studio", "app", "linux-x64")
@@ -15,7 +15,7 @@ KEY = Key("obs-rust/obs-studio", "app", "linux-x64")
 def layer(
     key: Key,
     seq: int,
-    kind: str,
+    kind: LayerKind,
     identity: str = "id",
     parent: str | None = None,
     blob: Path | None = None,

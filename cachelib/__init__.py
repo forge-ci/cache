@@ -1,5 +1,6 @@
 """forge-ci/cache: a delta-chained, content-addressed build cache."""
 
+from ._env import EnvKey
 from .chain import (
     MAX_DELTA_CHAIN,
     PushPlan,
@@ -13,6 +14,7 @@ from .manifest import (
     FULL,
     Entry,
     Key,
+    LayerKind,
     Manifest,
     ManifestError,
     chain_of,
@@ -23,29 +25,50 @@ from .manifest import (
     parse_seq,
     seq_name,
 )
-from .sessions import ReplayReport, ReplayStep, Session, SessionLog, replay
+from .retention import EvictedEntry, KeptEntry, SweepReport
+from .sessions import (
+    EventOutcome,
+    ReplayReport,
+    ReplayStep,
+    Session,
+    SessionEvent,
+    SessionLog,
+    SessionOp,
+    SessionStatus,
+    replay,
+)
 from .snapshot import Snapshotter, SnapshotUnavailable, available
-from .store import FileStore, OciStore, Registry, digest_of, repository_name
+from .store import FileStore, OciStore, Registry, RegistryScheme, digest_of, repository_name
 
 __all__ = [
     "DELTA",
     "FULL",
     "MAX_DELTA_CHAIN",
     "Entry",
+    "EnvKey",
+    "EventOutcome",
+    "EvictedEntry",
     "FileStore",
+    "KeptEntry",
     "Key",
+    "LayerKind",
     "Manifest",
     "ManifestError",
     "OciStore",
     "PushPlan",
     "Registry",
+    "RegistryScheme",
     "ReplayReport",
     "ReplayStep",
     "RestorePlan",
     "Session",
+    "SessionEvent",
     "SessionLog",
+    "SessionOp",
+    "SessionStatus",
     "SnapshotUnavailable",
     "Snapshotter",
+    "SweepReport",
     "available",
     "chain_of",
     "describe",

@@ -18,17 +18,92 @@ torn document.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
-from typing import Any
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import Enum
+from typing import TypedDict
 
 SCHEMA = 1
 SEQ_DIGITS = 6
-FULL = "full"
-DELTA = "delta"
 
 
 class ManifestError(ValueError):
     """A manifest that cannot be trusted to name a restorable layer."""
+
+
+class LayerKind(Enum):
+    FULL = "full"
+    DELTA = "delta"
+
+    @classmethod
+    def parse(cls, value: LayerKind | str) -> LayerKind:
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(value)
+        except ValueError as error:
+            raise ManifestError(
+                f"kind must be {cls.FULL.value!r} or {cls.DELTA.value!r}, got {value!r}"
+            ) from error
+
+
+FULL = LayerKind.FULL
+DELTA = LayerKind.DELTA
+
+
+class KeyWire(TypedDict):
+    repo: str
+    family: str
+    platform: str
+
+
+class ManifestWire(TypedDict):
+    bytes: int
+    created_at: str
+    digest: str
+    entries: int | None
+    identity: str
+    key: KeyWire
+    kind: str
+    parent: str | None
+    ref: str
+    run_id: str
+    schema: int
+    seq: int
+    source_sha: str
+    tool: str
+
+
+def _expect_str(raw: Mapping[str, object], field_name: str, default: str | None = None) -> str:
+    value = raw.get(field_name, default)
+    if not isinstance(value, str):
+        raise ManifestError(f"manifest field {field_name!r} must be a string")
+    return value
+
+
+def _expect_optional_str(raw: Mapping[str, object], field_name: str) -> str | None:
+    value = raw.get(field_name)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ManifestError(f"manifest field {field_name!r} must be a string or null")
+    return value
+
+
+def _expect_int(raw: Mapping[str, object], field_name: str, default: int | None = None) -> int:
+    value = raw.get(field_name, default)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ManifestError(f"manifest field {field_name!r} must be an integer")
+    return value
+
+
+def _expect_optional_int(raw: Mapping[str, object], field_name: str) -> int | None:
+    value = raw.get(field_name)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ManifestError(f"manifest field {field_name!r} must be an integer or null")
+    return value
 
 
 def seq_name(seq: int) -> str:
@@ -82,6 +157,17 @@ class Key:
         """OCI tag: the key is in the repository name, so the tag is the seq."""
         return seq_name(seq)
 
+    def to_wire(self) -> KeyWire:
+        return {"repo": self.repo, "family": self.family, "platform": self.platform}
+
+    @classmethod
+    def from_mapping(cls, raw: Mapping[str, object]) -> Key:
+        return cls(
+            repo=_expect_str(raw, "repo"),
+            family=_expect_str(raw, "family"),
+            platform=_expect_str(raw, "platform"),
+        )
+
 
 @dataclass(frozen=True)
 class Manifest:
@@ -90,7 +176,7 @@ class Manifest:
     key: Key
     seq: int
     identity: str
-    kind: str
+    kind: LayerKind
     digest: str
     bytes: int
     created_at: str
@@ -103,29 +189,72 @@ class Manifest:
     schema: int = SCHEMA
 
     def __post_init__(self) -> None:
-        if self.kind not in (FULL, DELTA):
-            raise ManifestError(f"kind must be {FULL!r} or {DELTA!r}, got {self.kind!r}")
-        if self.kind == DELTA and not self.parent:
+        if not isinstance(self.kind, LayerKind):
+            raise ManifestError(
+                f"kind must be {FULL.value!r} or {DELTA.value!r}, got {self.kind!r}"
+            )
+        if self.kind is DELTA and not self.parent:
             raise ManifestError("a delta layer must name its parent")
-        if self.kind == FULL and self.parent:
+        if self.kind is FULL and self.parent:
             raise ManifestError("a full layer cannot have a parent")
         if not self.digest.startswith("sha256:") or len(self.digest) != len("sha256:") + 64:
             raise ManifestError(f"digest must be sha256:<64 hex>, got {self.digest!r}")
         if not self.identity:
             raise ManifestError("identity is the compatibility contract; it cannot be empty")
 
+    def to_wire(self) -> ManifestWire:
+        return {
+            "bytes": self.bytes,
+            "created_at": self.created_at,
+            "digest": self.digest,
+            "entries": self.entries,
+            "identity": self.identity,
+            "key": self.key.to_wire(),
+            "kind": self.kind.value,
+            "parent": self.parent,
+            "ref": self.ref,
+            "run_id": self.run_id,
+            "schema": self.schema,
+            "seq": self.seq,
+            "source_sha": self.source_sha,
+            "tool": self.tool,
+        }
+
     def to_json(self) -> str:
-        data = asdict(self)
-        data["key"] = asdict(self.key)
-        return json.dumps(data, indent=2, sort_keys=True) + "\n"
+        return json.dumps(self.to_wire(), indent=2, sort_keys=True) + "\n"
+
+    @classmethod
+    def from_mapping(cls, key: Key, raw: Mapping[str, object]) -> Manifest:
+        raw_kind = raw.get("kind")
+        if not isinstance(raw_kind, (LayerKind, str)):
+            raise ManifestError(f"kind must be {FULL.value!r} or {DELTA.value!r}, got {raw_kind!r}")
+        return cls(
+            key=key,
+            seq=_expect_int(raw, "seq"),
+            identity=_expect_str(raw, "identity"),
+            kind=LayerKind.parse(raw_kind),
+            digest=_expect_str(raw, "digest"),
+            bytes=_expect_int(raw, "bytes"),
+            created_at=_expect_str(raw, "created_at"),
+            parent=_expect_optional_str(raw, "parent"),
+            ref=_expect_str(raw, "ref", ""),
+            source_sha=_expect_str(raw, "source_sha", ""),
+            run_id=_expect_str(raw, "run_id", ""),
+            entries=_expect_optional_int(raw, "entries"),
+            tool=_expect_str(raw, "tool", "cachectl"),
+            schema=_expect_int(raw, "schema", SCHEMA),
+        )
 
     @classmethod
     def from_json(cls, text: str) -> Manifest:
-        raw: dict[str, Any] = json.loads(text)
-        key = raw.pop("key")
-        if not isinstance(key, dict):
+        parsed: object = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ManifestError("manifest must be a JSON object")
+        raw_key = parsed.get("key")
+        if not isinstance(raw_key, dict):
             raise ManifestError("manifest is missing its key")
-        return cls(key=Key(**key), **raw)
+        key = Key.from_mapping(raw_key)
+        return cls.from_mapping(key, parsed)
 
 
 def order(manifests: list[Manifest]) -> list[Manifest]:
@@ -160,7 +289,7 @@ def chain_of(manifests: list[Manifest], tip: Manifest) -> list[Manifest]:
     by_digest = {m.digest: m for m in manifests}
     walk: list[Manifest] = [tip]
     seen = {tip.digest}
-    while walk[-1].kind == DELTA:
+    while walk[-1].kind is DELTA:
         parent = by_digest.get(walk[-1].parent or "")
         if parent is None or parent.digest in seen:
             return []
@@ -175,4 +304,4 @@ class Entry:
 
     manifest: Manifest
     location: str = ""
-    extra: dict[str, Any] = field(default_factory=dict)
+    extra: tuple[tuple[str, str], ...] = ()

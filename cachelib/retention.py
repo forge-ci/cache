@@ -27,8 +27,68 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
+from typing import TypedDict
 
 from .manifest import FULL, Key, Manifest, order
+
+
+class KeptEntryWire(TypedDict):
+    seq: int
+    reason: str
+
+
+class EvictedEntryWire(TypedDict):
+    seq: int
+    digest: str
+    bytes: int
+
+
+class SweepReportWire(TypedDict):
+    key: str
+    dry_run: bool
+    kept: list[KeptEntryWire]
+    evicted: list[EvictedEntryWire]
+    blobs_deleted: list[str]
+    bytes_freed: int
+
+
+@dataclass(frozen=True)
+class KeptEntry:
+    seq: int
+    reason: str
+
+    def to_wire(self) -> KeptEntryWire:
+        return {"seq": self.seq, "reason": self.reason}
+
+
+@dataclass(frozen=True)
+class EvictedEntry:
+    seq: int
+    digest: str
+    bytes: int
+
+    def to_wire(self) -> EvictedEntryWire:
+        return {"seq": self.seq, "digest": self.digest, "bytes": self.bytes}
+
+
+@dataclass(frozen=True)
+class SweepReport:
+    key: str
+    dry_run: bool
+    kept: tuple[KeptEntry, ...]
+    evicted: tuple[EvictedEntry, ...]
+    blobs_deleted: tuple[str, ...]
+    bytes_freed: int
+
+    def to_wire(self) -> SweepReportWire:
+        return {
+            "key": self.key,
+            "dry_run": self.dry_run,
+            "kept": [entry.to_wire() for entry in self.kept],
+            "evicted": [entry.to_wire() for entry in self.evicted],
+            "blobs_deleted": list(self.blobs_deleted),
+            "bytes_freed": self.bytes_freed,
+        }
 
 
 @dataclass(frozen=True)
@@ -58,7 +118,7 @@ def chains_of(entries: list[Manifest]) -> list[Chain]:
     """Split one identity's ordered entries into base-anchored chains, oldest first."""
     built: list[Chain] = []
     for manifest in order(entries):
-        if manifest.kind == FULL or not built:
+        if manifest.kind is FULL or not built:
             built.append(Chain([manifest]))
         else:
             built[-1].layers.append(manifest)
@@ -185,15 +245,15 @@ def sweep_all(
     max_bytes: int | None = None,
     protect: set[str] | None = None,
     dry_run: bool = True,
-    keys: list | None = None,
-) -> list[dict]:
+    keys: list[Key] | None = None,
+) -> list[SweepReport]:
     """Sweep every key in the store and return one report per key.
 
     This is the scheduled entry point: a sweep is an administrative decision made
     on a timer, never something a publish waits for. `dry_run` defaults to True so
     an operator (or a new caller) has to ask for deletion explicitly.
     """
-    reports: list[dict] = []
+    reports: list[SweepReport] = []
     for key in keys if keys is not None else store.keys():
         entries = store.entries(key)
         if not entries:
@@ -243,15 +303,15 @@ class SweepScheduler:
         self.runs = 0
         self.failures = 0
 
-    def run_once(self) -> list[dict]:
+    def run_once(self) -> list[SweepReport]:
         """Sweep every key once. Never raises: a broken sweep must not kill the timer."""
         try:
             reports = sweep_all(
                 self.store, keep=self.keep, max_bytes=self.max_bytes, dry_run=self.dry_run
             )
             self.runs += 1
-            evicted = sum(len(report["evicted"]) for report in reports)
-            freed = sum(report["bytes_freed"] for report in reports)
+            evicted = sum(len(report.evicted) for report in reports)
+            freed = sum(report.bytes_freed for report in reports)
             self.log(
                 f"sweep: {len(reports)} key(s), {evicted} entr(y/ies) evicted, "
                 f"{freed} B freed (dry_run={self.dry_run})"
@@ -262,7 +322,7 @@ class SweepScheduler:
             self.log(f"sweep failed: {type(error).__name__}: {error}")
             return []
 
-    def start(self) -> "SweepScheduler":
+    def start(self) -> SweepScheduler:
         if self._thread is not None:
             return self
 
@@ -301,33 +361,41 @@ def orphan_blobs(store, evicted: list[Manifest]) -> list[str]:
     return [manifest.digest for manifest in evicted if manifest.digest not in still_referenced]
 
 
-def apply_sweep(store, plan: SweepPlan, *, dry_run: bool = False) -> dict:
+def apply_sweep(store, plan: SweepPlan, *, dry_run: bool = False) -> SweepReport:
     """Delete the planned entries, then the blobs nobody references any more."""
-    report = {
-        "key": plan.key.prefix,
-        "dry_run": dry_run,
-        "kept": [
-            {"seq": manifest.seq, "reason": plan.reasons.get(manifest.seq, "")}
-            for manifest in plan.keep
-        ],
-        "evicted": [
-            {"seq": manifest.seq, "digest": manifest.digest, "bytes": manifest.bytes}
-            for manifest in plan.evict
-        ],
-        "blobs_deleted": [],
-        "bytes_freed": 0,
-    }
+    kept = tuple(
+        KeptEntry(seq=manifest.seq, reason=plan.reasons.get(manifest.seq, ""))
+        for manifest in plan.keep
+    )
+    evicted = tuple(
+        EvictedEntry(seq=manifest.seq, digest=manifest.digest, bytes=manifest.bytes)
+        for manifest in plan.evict
+    )
     if dry_run or plan.empty:
-        return report
+        return SweepReport(
+            key=plan.key.prefix,
+            dry_run=dry_run,
+            kept=kept,
+            evicted=evicted,
+            blobs_deleted=(),
+            bytes_freed=0,
+        )
 
     orphans = orphan_blobs(store, plan.evict)
     for manifest in plan.evict:
         path = store.root / manifest.key.prefix / f"{manifest.key.tag(manifest.seq)}.json"
         path.unlink(missing_ok=True)
+    deleted: list[str] = []
     for digest in orphans:
         blob = store.root / "blobs" / digest.replace(":", "/", 1)
         if blob.exists():
             blob.unlink()
-            report["blobs_deleted"].append(digest)
-    report["bytes_freed"] = plan.evicted_bytes()
-    return report
+            deleted.append(digest)
+    return SweepReport(
+        key=plan.key.prefix,
+        dry_run=dry_run,
+        kept=kept,
+        evicted=evicted,
+        blobs_deleted=tuple(deleted),
+        bytes_freed=plan.evicted_bytes(),
+    )

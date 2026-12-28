@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from .manifest import (
     DELTA,
     FULL,
+    Key,
+    LayerKind,
     Manifest,
     chain_of,
     for_identity,
@@ -36,14 +38,14 @@ MAX_DELTA_CHAIN = 5
 
 @dataclass(frozen=True)
 class PushPlan:
-    kind: str
+    kind: LayerKind
     parent: Manifest | None
     seq: int
     reason: str
 
     @property
     def is_full(self) -> bool:
-        return self.kind == FULL
+        return self.kind is FULL
 
 
 @dataclass(frozen=True)
@@ -65,9 +67,10 @@ class RestorePlan:
 
 
 def plan_push(
-    manifests: list[Manifest], key, identity: str, max_delta: int = MAX_DELTA_CHAIN
+    manifests: list[Manifest], key: Key, identity: str, max_delta: int = MAX_DELTA_CHAIN
 ) -> PushPlan:
     """Decide the layer a new publish should write for KEY/IDENTITY."""
+    del key
     if max_delta < 1:
         raise ValueError("max_delta must be at least 1")
     seq = next_seq(manifests)
@@ -83,7 +86,7 @@ def plan_push(
             seq,
             f"chain for {tip.digest[:19]} is incomplete: a new base is cheaper than an unverifiable delta",
         )
-    deltas = sum(1 for layer in chain if layer.kind == DELTA)
+    deltas = sum(1 for layer in chain if layer.kind is DELTA)
     if deltas >= max_delta:
         return PushPlan(
             FULL,

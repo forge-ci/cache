@@ -23,7 +23,7 @@ class RetentionFixtureTest(unittest.TestCase):
         self.key = Key(**self.doc["key"])
 
     def manifests(self, case: dict) -> list[Manifest]:
-        return [Manifest(key=self.key, **entry) for entry in case["manifests"]]
+        return [Manifest.from_mapping(self.key, entry) for entry in case["manifests"]]
 
     def test_the_corpus_is_shared_and_does_not_shrink(self):
         self.assertGreaterEqual(len(self.doc["cases"]), 7)
