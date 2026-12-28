@@ -43,9 +43,11 @@ opt-level = 2
 [profile.test.package.sha2]
 opt-level = 2
 
-[package.metadata.soldr]
+[workspace]
+
+[workspace.metadata.soldr]
 targets = ["x86_64-unknown-linux-gnu"]
 
-[package.metadata.soldr.lint]
+[workspace.metadata.soldr.lint]
 steps = ["fmt", "clippy"]
 
