@@ -60,6 +60,8 @@ jobs:
             --skip-rust-lint "$SKIP_RUST_LINT" \
             --github-output "$GITHUB_OUTPUT"
 
+  # Shared by `rust-lint` (skip-gated on attested PRs) and `gate-rust` (always
+  # runs per GATE-019), so this selector stays active even when `rust-lint` skips.
   select-pool:
     name: select runner pool
     runs-on: ubuntu-24.04
