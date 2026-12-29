@@ -16,6 +16,7 @@ Constraints this module encodes rather than hides:
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,8 @@ def magic(path: str | Path) -> str:
         ["stat", "-f", "-c", "%t", str(path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     return result.stdout.strip() if result.returncode == 0 else ""
@@ -42,9 +45,16 @@ def available(path: str | Path) -> bool:
 
 
 def _run(*args: str) -> None:
-    result = subprocess.run(["btrfs", *args], capture_output=True, text=True, check=False)
+    result = subprocess.run(
+        ["btrfs", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if result.returncode != 0:
-        raise SnapshotUnavailable(f"btrfs {' '.join(args)}: {result.stderr.strip()}")
+        raise SnapshotUnavailable(f"btrfs {shlex.join(args)}: {result.stderr.strip()}")
 
 
 @dataclass(frozen=True)
@@ -87,6 +97,8 @@ class Snapshotter:
                 stdin=source,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
         if result.returncode != 0:

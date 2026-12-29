@@ -15,6 +15,7 @@ Lanes:
 
 from __future__ import annotations
 
+import shlex
 import shutil
 import subprocess
 import sys
@@ -27,8 +28,8 @@ ROOT = Path(__file__).resolve().parent
 CACHE_DIR = ROOT / ".cache"
 RUFF_SPEC = "ruff==0.15.18"
 PYRIGHTER_WHL = (
-    "https://github.com/forge-ci/pyrighter/releases/download/v0.3.0/"
-    "pyrighter-0.3.0-py3-none-any.whl"
+    "https://github.com/forge-ci/pyrighter/releases/download/v0.4.0/"
+    "pyrighter-0.4.0-py3-none-any.whl"
 )
 
 
@@ -37,7 +38,7 @@ def run(
     env: Mapping[EnvKey, str] | None = None,
     cwd: Path | None = None,
 ) -> int:
-    print(f"+ {' '.join(command)}", flush=True)
+    print(f"+ {shlex.join(command)}", flush=True)
     overrides: dict[EnvKey, str] = {EnvKey.PYTHONPATH: str(ROOT)}
     if env:
         overrides.update(env)

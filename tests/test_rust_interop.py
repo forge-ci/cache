@@ -47,6 +47,8 @@ class RustInteropTest(unittest.TestCase):
             cwd=CRATE,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env={**os.environ, "CARGO_TERM_COLOR": "never"},
         )
         binary = CRATE / "target" / "debug" / "cachestore"
@@ -65,7 +67,13 @@ class RustInteropTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def rust(self, *args: str, expect: int = 0) -> str:
-        result = subprocess.run([str(self.binary), *args], capture_output=True, text=True)
+        result = subprocess.run(
+            [str(self.binary), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         self.assertEqual(
             result.returncode, expect, f"stdout={result.stdout}\nstderr={result.stderr}"
         )
