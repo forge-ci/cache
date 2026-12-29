@@ -21,15 +21,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # ci-plan: .github/scripts/ci_plan.py::CacheCiPlan
   verify:
     name: verify attestations
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      attested: ${{ steps.verify.outputs.attested }}
-      trusted: ${{ steps.verify.outputs.trusted }}
-      skip_python-lint: ${{ steps.verify.outputs['skip_python-lint'] }}
-      skip_rust-lint: ${{ steps.verify.outputs['skip_rust-lint'] }}
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,6 +44,22 @@ jobs:
           PYTHONPATH="$RUNNER_TEMP/ci-lint" python3 -m ci_lint local-gate verify \
             --repo . --trust --github-output
 
+      - name: Emit typed CI plan
+        id: plan
+        env:
+          ATTESTED: ${{ steps.verify.outputs.attested }}
+          TRUSTED: ${{ steps.verify.outputs.trusted }}
+          SKIP_PYTHON_LINT: ${{ steps.verify.outputs['skip_python-lint'] }}
+          SKIP_RUST_LINT: ${{ steps.verify.outputs['skip_rust-lint'] }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/ci_plan.py \
+            --attested "$ATTESTED" \
+            --trusted "$TRUSTED" \
+            --skip-python-lint "$SKIP_PYTHON_LINT" \
+            --skip-rust-lint "$SKIP_RUST_LINT" \
+            --github-output "$GITHUB_OUTPUT"
+
   select-pool:
     name: select runner pool
     runs-on: ubuntu-24.04
@@ -55,7 +69,6 @@ jobs:
       id-token: write
     outputs:
       runs-on: ${{ steps.pool.outputs.runs-on || '"ubuntu-24.04"' }}
-      pool: ${{ steps.pool.outputs.pool || 'false' }}
     steps:
       - name: Select Dell pool or hosted fallback
         id: pool
@@ -69,7 +82,7 @@ jobs:
   python-lint:
     name: lint (python)
     needs: [verify]
-    if: ${{ !cancelled() && needs.verify.outputs['skip_python-lint'] != 'true' }}
+    if: ${{ fromJSON(needs.verify.outputs.plan).run_python_lint }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -93,8 +106,8 @@ jobs:
   rust-lint:
     name: lint (rust)
     needs: [verify, select-pool]
-    if: ${{ !cancelled() && needs.verify.outputs['skip_rust-lint'] != 'true' }}
-    runs-on: ${{ fromJSON(needs.select-pool.outputs.runs-on) }}
+    if: ${{ fromJSON(needs.verify.outputs.plan).run_rust_lint }}
+    runs-on: ${{ fromJSON(needs.select-pool.outputs.runs-on || '"ubuntu-24.04"') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -192,7 +205,7 @@ jobs:
   gate-rust:
     name: gate (rust)
     needs: [select-pool]
-    runs-on: ${{ fromJSON(needs.select-pool.outputs.runs-on) }}
+    runs-on: ${{ fromJSON(needs.select-pool.outputs.runs-on || '"ubuntu-24.04"') }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
