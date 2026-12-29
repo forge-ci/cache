@@ -120,6 +120,16 @@ class CacheCiPlanTest(unittest.TestCase):
             self.assertIs(payload["run_rust_lint"], True)
             self.assertIsInstance(payload["summary"], str)
 
+    def test_workflow_gates_lint_jobs_and_keeps_gate_rust_active(self) -> None:
+        workflow = (
+            Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("if: ${{ fromJSON(needs.verify.outputs.plan).run_python_lint }}", workflow)
+        self.assertIn("if: ${{ fromJSON(needs.verify.outputs.plan).run_rust_lint }}", workflow)
+        gate_rust_section = workflow.split("\n  gate-rust:\n", 1)[1]
+        self.assertIn("needs: [select-pool]", gate_rust_section)
+        self.assertNotIn("run_rust_lint", gate_rust_section)
+
 
 if __name__ == "__main__":
     unittest.main()

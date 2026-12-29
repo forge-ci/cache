@@ -151,22 +151,43 @@ def gate_lint() -> int:
         if fp_res.returncode == 1:
             return 0
 
-    commands = [
-        ["uv", "run", "--no-project", "--with", RUFF_SPEC, "ruff", "check", "."],
-        ["uv", "run", "--no-project", "--with", RUFF_SPEC, "ruff", "format", "--check", "."],
-        [
-            "uv",
-            "run",
-            "--no-project",
-            "--python",
-            "3.14",
-            "--with",
-            PYRIGHTER_WHL,
-            "pyrighter",
-            "--baselinemode",
-            "lock",
-        ],
+    # setup-soldr@v0 currently ships soldr v0.9.70 (predates forge-ci/soldr#5777
+    # native pyrighter and root-less pyproject.toml lint config); consolidate
+    # back onto `soldr lint python --check` once setup-soldr@v0 ships v0.9.71+.
+    ruff_check_cmd = [
+        "uv",
+        "run",
+        "--no-project",
+        "--with",
+        RUFF_SPEC,
+        "ruff",
+        "check",
+        ".",
+    ]  # ci-lint: allow GEN-039 setup-soldr@v0 v0.9.70 lacks soldr#5777 pyrighter / root-less pyproject config
+    ruff_fmt_cmd = [
+        "uv",
+        "run",
+        "--no-project",
+        "--with",
+        RUFF_SPEC,
+        "ruff",
+        "format",
+        "--check",
+        ".",
+    ]  # ci-lint: allow GEN-039 setup-soldr@v0 v0.9.70 lacks soldr#5777 pyrighter / root-less pyproject config
+    pyrighter_cmd = [  # ci-lint: allow GEN-039 setup-soldr@v0 v0.9.70 lacks soldr#5777 pyrighter / root-less pyproject config
+        "uv",
+        "run",
+        "--no-project",
+        "--python",
+        "3.14",
+        "--with",
+        PYRIGHTER_WHL,
+        "pyrighter",
+        "--baselinemode",
+        "lock",
     ]
+    commands = [ruff_check_cmd, ruff_fmt_cmd, pyrighter_cmd]
     code = 0
     for cmd in commands:
         code = run(cmd, cwd=ROOT)
