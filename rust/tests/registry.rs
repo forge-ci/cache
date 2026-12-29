@@ -6,9 +6,8 @@
 //! consumer can restore and publish without a Python process.
 
 use cachelib::registry::{OciStore, Registry};
-use cachelib::{Key, Kind};
+use cachelib::{Key, Kind, NormalizedPath};
 use std::fs;
-use std::path::PathBuf;
 
 fn endpoint() -> Option<(String, String)> {
     let host = std::env::var("CACHECTL_TEST_REGISTRY").ok()?;
@@ -17,8 +16,8 @@ fn endpoint() -> Option<(String, String)> {
     Some((host, scheme))
 }
 
-fn tempdir(name: &str) -> PathBuf {
-    let base = std::env::temp_dir().join(format!(
+fn tempdir(name: &str) -> NormalizedPath {
+    let base = NormalizedPath::temp_dir().join(format!(
         "cachelib-registry-{}-{}-{name}",
         std::process::id(),
         std::time::SystemTime::now()

@@ -1,12 +1,13 @@
 //! The embedded store: publish, read back, and refuse anything doubtful.
 
 use cachelib::store::{digest_of, now, FileStore};
-use cachelib::{Key, Kind};
+use cachelib::{Key, Kind, NormalizedPath};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn tempdir(name: &str) -> PathBuf {
-    let base = std::env::temp_dir().join(format!("cachelib-store-{}-{}", std::process::id(), name));
+fn tempdir(name: &str) -> NormalizedPath {
+    let base =
+        NormalizedPath::temp_dir().join(format!("cachelib-store-{}-{}", std::process::id(), name));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
     base
@@ -16,8 +17,8 @@ fn key() -> Key {
     Key::new("obs-rust/obs-studio", "app", "linux-x64").unwrap()
 }
 
-fn layer(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
-    let path = dir.join(name);
+fn layer(dir: &Path, name: &str, bytes: &[u8]) -> NormalizedPath {
+    let path = NormalizedPath::new(dir).join(name);
     fs::write(&path, bytes).unwrap();
     path
 }

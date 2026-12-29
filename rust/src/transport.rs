@@ -2,12 +2,13 @@
 
 use crate::is_sha256_digest;
 use crate::layer::LayerManifest;
+use crate::normalized_path::NormalizedPath;
 use crate::store::{digest_of, FileStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufWriter, Cursor, Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
 const FRAME_SIZE: usize = 2 << 20;
@@ -78,12 +79,14 @@ pub fn compress_layer(
 
 /// A node-local cache of ready-to-map layer images.
 pub struct LayerPull {
-    root: PathBuf,
+    root: NormalizedPath,
 }
 
 impl LayerPull {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: NormalizedPath::new(root),
+        }
     }
 
     /// Download the encoded bytes, resuming at the saved offset on retry.
@@ -94,7 +97,7 @@ impl LayerPull {
         image_size: u64,
         blob: &TransportBlob,
         open: impl FnOnce(u64) -> io::Result<R>,
-    ) -> io::Result<PathBuf> {
+    ) -> io::Result<NormalizedPath> {
         if !is_sha256_digest(image_digest) || !is_sha256_digest(&blob.digest) {
             return Err(invalid("invalid layer or transport digest"));
         }
@@ -155,7 +158,7 @@ impl LayerPull {
         base_url: &str,
         token: Option<&str>,
         manifest: &LayerManifest,
-    ) -> io::Result<PathBuf> {
+    ) -> io::Result<NormalizedPath> {
         manifest.canonical_bytes().map_err(io::Error::other)?;
         let blob = manifest
             .transport

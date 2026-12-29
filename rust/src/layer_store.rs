@@ -9,6 +9,7 @@ use crate::cache_retention::{
 };
 use crate::is_sha256_digest;
 use crate::layer::LayerManifest;
+use crate::normalized_path::NormalizedPath;
 use crate::store::FileStore;
 use crate::transport::compress_layer;
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::Path;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LayerSet {
@@ -25,7 +26,7 @@ pub struct LayerSet {
 }
 
 pub struct LayerStore {
-    root: PathBuf,
+    root: NormalizedPath,
 }
 
 /// Keeps the set in use until this handle is dropped.
@@ -36,9 +37,9 @@ pub struct LayerLease {
 
 impl LayerStore {
     /// Use the same root as the cache server.
-    pub fn open(root: impl Into<PathBuf>) -> Self {
+    pub fn open(root: impl AsRef<Path>) -> Self {
         Self {
-            root: root.into().join("layers"),
+            root: NormalizedPath::new(root).join("layers"),
         }
     }
 
@@ -214,7 +215,7 @@ impl LayerStore {
             let entry = entry?;
             let digest = format!("sha256:{}", entry.file_name().to_string_lossy());
             if is_sha256_digest(&digest) && !retained.contains(&digest) {
-                fs::remove_file(entry.path())?;
+                fs::remove_file(NormalizedPath::from_dir_entry(&entry))?;
             }
         }
         Ok(plan)

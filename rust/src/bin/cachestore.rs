@@ -11,19 +11,18 @@
 //! reads the same store with the Python package (and the other way round), which
 //! is the only way "the two implementations agree" is a fact rather than a hope.
 
-use cachelib::{store::FileStore, Key};
+use cachelib::{store::FileStore, Key, NormalizedPath};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 struct Args {
-    store: PathBuf,
+    store: NormalizedPath,
     repo: String,
     family: String,
     platform: String,
     identity: String,
-    stream: Option<PathBuf>,
-    dest: Option<PathBuf>,
+    stream: Option<NormalizedPath>,
+    dest: Option<NormalizedPath>,
 }
 
 fn parse(args: &[String]) -> Result<(String, Args), String> {
@@ -56,13 +55,13 @@ fn parse(args: &[String]) -> Result<(String, Args), String> {
     Ok((
         command,
         Args {
-            store: PathBuf::from(take("store").ok_or("--store is required")?),
+            store: NormalizedPath::new(take("store").ok_or("--store is required")?),
             repo: take("repo").ok_or("--repo is required")?,
             family: take("family").ok_or("--family is required")?,
             platform: take("platform").ok_or("--platform is required")?,
             identity: take("identity").unwrap_or_default(),
-            stream: take("stream").map(PathBuf::from),
-            dest: take("dest").map(PathBuf::from),
+            stream: take("stream").map(NormalizedPath::new),
+            dest: take("dest").map(NormalizedPath::new),
         },
     ))
 }

@@ -5,11 +5,11 @@
 //! implementation answers differently is a bug in one of them.
 
 use cachelib::retention::{chains_of, plan_sweep};
-use cachelib::{Key, Manifest, ManifestError};
+use cachelib::{Key, Manifest, ManifestError, NormalizedPath};
 use serde_json::Value;
 
 fn corpus() -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = NormalizedPath::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("fixtures")
         .join("retention.json");
