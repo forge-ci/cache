@@ -849,8 +849,6 @@ def main() -> int:
     )
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
         if scheduler is not None:
             scheduler.stop()

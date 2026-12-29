@@ -50,6 +50,8 @@ class ParityTest(unittest.TestCase):
             cwd=REPO,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             env={**os.environ, "PYTHONPATH": str(REPO)},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
