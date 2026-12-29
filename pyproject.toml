@@ -3,7 +3,7 @@
 [tool.pyrighter]
 typeCheckingMode = "basic"
 pythonVersion = "3.14"
-include = ["cachelib", "cachectl.py", "cache_server.py", "ci.py", "tests"]
+include = ["cachelib", "cachectl.py", "cache_server.py", "ci.py", "tests", ".github/scripts"]
 
 # Explicit rules, so the gate cannot change under us: ruff's defaults widened
 # between releases and turned a green repo red without a code change.
