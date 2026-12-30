@@ -169,3 +169,10 @@ with:
 `docs/design.md` has the full surface, the "computed, not passed" rule it
 follows, and the failure semantics (an unreachable store is a miss, never a red
 build).
+
+## Optional concurrent chunk mirror
+
+The fleet service can back up complete layers to a private S3-compatible
+prefix and recover missing blobs by digest. See [operations and cost model](docs/mirror.md)
+and [local measurements](docs/bench/mirror.md). Existing deployments need no
+new dependency or configuration.

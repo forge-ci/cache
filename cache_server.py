@@ -32,7 +32,7 @@ import json
 import os
 import re
 import sys
-import tempfile
+import threading
 import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -59,7 +59,7 @@ from cachelib.sessions import (
     replay,
     restore_signature,
 )
-from cachelib.store import FileStore, digest_of
+from cachelib.store import FileStore
 
 QueryParams = dict[str, list[str]]
 
@@ -472,12 +472,23 @@ class Conflict(ValueError):
     """Well-formed request, forbidden by the session's state (409, not 400)."""
 
 
+class ChunkMirror(Protocol):
+    """The mirror verifies bytes and atomically installs a restored destination."""
+
+    def publish(self, source: Path, digest: str, /) -> None: ...
+    def restore(self, destination: Path, digest: str, /) -> None: ...
+
+
 class State:
     """Everything a request needs, injected rather than imported as globals."""
 
-    def __init__(self, store_root: Path, db_path: Path) -> None:
+    def __init__(self, store_root: Path, db_path: Path, mirror: ChunkMirror | None = None) -> None:
         self.store_root = store_root
         self.db_path = db_path
+        self.mirror = mirror
+        self.publish_lock = threading.Lock()
+        # Fixed stripes bound lock count, even for arbitrary unknown digests.
+        self.restore_locks = [threading.Lock() for _ in range(64)]
 
     def log(self) -> SessionLog:
         return SessionLog(self.db_path)
@@ -497,24 +508,14 @@ class Handler(BaseHTTPRequestHandler):
         header = self.headers.get("Authorization", "")
         return header == f"Bearer {AUTH_TOKEN}"
 
-    def log_message(self, fmt: str, *args: object) -> None:  # noqa: A003
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A003
         if get_env_flag(EnvKey.CACHECTL_VERBOSE):
-            sys.stderr.write(f"{self.address_string()} {fmt % args}\n")
+            sys.stderr.write(f"{self.address_string()} {format % args}\n")
 
-    def _send(
-        self,
-        code: int,
-        payload: WireSerializable | None = None,
-        body: bytes | None = None,
-        content_type: str = "application/json",
-    ) -> None:
-        data = (
-            body
-            if body is not None
-            else json.dumps(payload.to_wire() if payload is not None else {}).encode()
-        )
+    def _send(self, code: int, payload: WireSerializable | None = None) -> None:
+        data = json.dumps(payload.to_wire() if payload is not None else {}).encode()
         self.send_response(code)
-        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -522,11 +523,14 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, code: int, message: str) -> None:
         self._send(code, ErrorResponse(message))
 
-    def _body(self) -> bytes:
+    def _content_length(self) -> int:
         length = int(self.headers.get("Content-Length") or 0)
         if length < 0 or length > MAX_PUBLISH_BYTES:
             raise ValueError(f"body of {length} bytes is outside the accepted range")
-        return self.rfile.read(length) if length else b""
+        return length
+
+    def _body(self) -> bytes:
+        return self.rfile.read(self._content_length())
 
     def _json_body(self) -> dict[str, object]:
         raw = self._body()
@@ -659,30 +663,35 @@ class Handler(BaseHTTPRequestHandler):
         session_id = match["id"]
         with self.state.log() as log:
             session = self._open_session(log, session_id)
-            body = self._body()
-            if not body:
+            length = self._content_length()
+            if not length:
                 raise ValueError("publish needs the layer bytes as the request body")
             store = self.state.store()
-            plan = plan_push(store.entries(session.key), session.key, session.identity)
-            with tempfile.TemporaryDirectory() as tmp:
-                staged = Path(tmp) / "layer"
-                staged.write_bytes(body)
+            digest = store.receive_blob(self.rfile, length)
+            # Only sequence assignment and local manifest publication are serialized.
+            with self.state.publish_lock:
+                plan = plan_push(store.entries(session.key), session.key, session.identity)
                 manifest = Manifest(
                     key=session.key,
                     seq=plan.seq,
                     identity=session.identity,
                     kind=plan.kind,
                     parent=plan.parent.digest if plan.parent else None,
-                    digest=digest_of(staged),
-                    bytes=staged.stat().st_size,
+                    digest=digest,
+                    bytes=length,
                     created_at=session.started_at,
                     ref=session.ref,
                     source_sha=session.sha,
                     run_id=session.run_id,
                 )
-                store.put_blob(manifest, staged)
-            store.put_manifest(manifest)
+                store.put_manifest(manifest)
             record_publish(log, session_id, plan, manifest)
+        if self.state.mirror is not None:
+            try:
+                self.state.mirror.publish(store.blob_path(digest), digest)
+            except OSError:
+                # Do not log backend URLs or credentials.
+                print(f"cache-server: mirror publish failed for {digest}", file=sys.stderr)
         self._send(
             201,
             PublishResponse(
@@ -719,14 +728,26 @@ class Handler(BaseHTTPRequestHandler):
 
     def get_blob(self, match: re.Match[str], _query: QueryParams) -> None:
         digest = match["digest"]
-        store = self.state.store()
-        path = store.root / "blobs" / digest.replace(":", "/", 1)
+        path = self.state.store().blob_path(digest)
+        mirror = self.state.mirror
+        if mirror is not None and not path.exists():
+            locks = self.state.restore_locks
+            with locks[int(digest[-2:], 16) % len(locks)]:
+                if not path.exists():
+                    try:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        mirror.restore(path, digest)
+                    except OSError:
+                        raise FileNotFoundError(f"blob {digest} is not in the store") from None
         if not path.exists():
             raise FileNotFoundError(f"blob {digest} is not in the store")
-        self._send(200, body=path.read_bytes(), content_type="application/octet-stream")
+        self._send_file(path)
 
     def get_layer_blob(self, match: re.Match[str], _query: QueryParams) -> None:
         path = self.state.store_root / "layers" / "blobs" / "sha256" / match["digest"][7:]
+        self._send_file(path)
+
+    def _send_file(self, path: Path) -> None:
         with path.open("rb") as blob:
             size = os.fstat(blob.fileno()).st_size
             start = 0
@@ -804,6 +825,9 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--store", default=".cachectl", help="store root (file backend)")
+    parser.add_argument(
+        "--chunk-config", type=Path, help="private TOML configuration for the optional chunk mirror"
+    )
     parser.add_argument("--db", default="sqlite.db", help="session log")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
@@ -825,7 +849,14 @@ def main() -> int:
         help="log what the timer would delete without deleting it",
     )
     args = parser.parse_args()
-    state = State(Path(args.store), Path(args.db))
+    mirror = None
+    if args.chunk_config is not None:
+        if not AUTH_TOKEN:
+            parser.error("--chunk-config requires CACHECTL_TOKEN")
+        from cachelib.mirror import open_mirror
+
+        mirror = open_mirror(args.chunk_config)
+    state = State(Path(args.store), Path(args.db), mirror)
     server = make_server(state, args.host, args.port)
     scheduler = None
     if args.sweep_interval > 0:
