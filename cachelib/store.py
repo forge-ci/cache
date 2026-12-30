@@ -20,12 +20,13 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TypedDict
+from typing import Protocol, TypedDict
 
 from ._env import EnvKey, get_env
 from .manifest import Entry, Key, LayerKind, Manifest, ManifestError, parse_seq
@@ -37,6 +38,10 @@ def digest_of(path: Path) -> str:
         for block in iter(lambda: handle.read(1 << 20), b""):
             sha.update(block)
     return f"sha256:{sha.hexdigest()}"
+
+
+class BlobReader(Protocol):
+    def read(self, size: int, /) -> bytes: ...
 
 
 class FileStore:
@@ -78,38 +83,63 @@ class FileStore:
         directory = self._dir(manifest.key)
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / f"{manifest.key.tag(manifest.seq)}.json"
-        staging = target.with_suffix(".json.tmp")
-        staging.write_text(manifest.to_json())
-        try:
-            os.link(staging, target)  # atomic, and fails on a lost race
-        except FileExistsError:
-            existing = Manifest.from_json(target.read_text())
-            if existing != manifest:
-                raise ManifestError(
-                    f"{target.name} already holds a different layer; publish under the next sequence"
-                )
-        finally:
-            staging.unlink(missing_ok=True)
+        # Each writer needs a private inode, even when both target the same sequence.
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            staging = Path(tmp) / "manifest"
+            staging.write_text(manifest.to_json())
+            try:
+                os.link(staging, target)
+            except FileExistsError:
+                existing = Manifest.from_json(target.read_text())
+                if existing != manifest:
+                    raise ManifestError(
+                        f"{target.name} already holds a different layer; publish under the next sequence"
+                    )
 
     # -- blobs -------------------------------------------------------------
-    def _blob(self, digest: str) -> Path:
+    def blob_path(self, digest: str) -> Path:
         return self.root / "blobs" / digest.replace(":", "/", 1)
+
+    _blob = blob_path
+
+    def receive_blob(self, source: BlobReader, length: int, expected: str | None = None) -> str:
+        """Stream exactly one body to a private inode. Publish only complete content."""
+        if length < 0:
+            raise ValueError("negative blob length")
+        directory = self.root / "blobs" / "sha256"
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory) as tmp:
+            staged = Path(tmp) / "blob"
+            sha = hashlib.sha256()
+            remaining = length
+            with staged.open("wb") as out:
+                while remaining:
+                    block = source.read(min(remaining, 1 << 20))
+                    if not block:
+                        raise ValueError("incomplete layer body")
+                    out.write(block)
+                    sha.update(block)
+                    remaining -= len(block)
+            digest = f"sha256:{sha.hexdigest()}"
+            if expected is not None and digest != expected:
+                raise ManifestError(f"layer hashes to {digest}, manifest says {expected}")
+            try:
+                os.link(staged, self.blob_path(digest))
+            except FileExistsError:
+                pass  # Same digest, already committed by another writer.
+            return digest
 
     def put_blob(self, manifest: Manifest, source: str | Path) -> None:
         source = Path(source)
-        actual = digest_of(source)
-        if actual != manifest.digest:
-            raise ManifestError(f"{source} hashes to {actual}, manifest says {manifest.digest}")
-        target = self._blob(manifest.digest)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.exists():
-            return  # content addressed: already there
-        staging = target.with_suffix(".part")
-        shutil.copyfile(source, staging)
-        os.replace(staging, target)
+        if self.blob_path(manifest.digest).exists():
+            if digest_of(source) != manifest.digest:
+                raise ManifestError(f"{source} does not match {manifest.digest}")
+            return
+        with source.open("rb") as stream:
+            self.receive_blob(stream, os.fstat(stream.fileno()).st_size, manifest.digest)
 
     def get_blob(self, manifest: Manifest, destination: str | Path) -> Path:
-        source = self._blob(manifest.digest)
+        source = self.blob_path(manifest.digest)
         if not source.exists():
             raise FileNotFoundError(f"blob {manifest.digest} is not in {self.root}")
         destination = Path(destination)
