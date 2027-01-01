@@ -35,11 +35,13 @@ jobs:
 
       - name: Verify client-optional lint attestations
         id: verify
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/ci-lint"
           git -C "$RUNNER_TEMP/ci-lint" fetch --depth 1 \
-            https://github.com/forge-ci/ci.yml.git 9b4a79f6e37f49f4ac8e4df126127e19fcaeb848
+            https://github.com/forge-ci/ci.yml.git 4150bd3d6d9f07c3aa31f0a545c7f945c381b31e
           git -C "$RUNNER_TEMP/ci-lint" checkout -q FETCH_HEAD
           PYTHONPATH="$RUNNER_TEMP/ci-lint" python3 -m ci_lint local-gate verify \
             --repo . --trust --github-output
@@ -75,7 +77,7 @@ jobs:
       - name: Select Dell pool or hosted fallback
         id: pool
         continue-on-error: true
-        uses: forge-ci/ci.yml/actions/pool-select@9b4a79f6e37f49f4ac8e4df126127e19fcaeb848
+        uses: forge-ci/ci.yml/actions/pool-select@4150bd3d6d9f07c3aa31f0a545c7f945c381b31e
         with:
           labels: ${{ vars.FORGE_POOL_LABELS }}
           fallback: ubuntu-24.04
