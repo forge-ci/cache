@@ -286,7 +286,6 @@ class Mirror:
 
 
 def open_mirror(path: Path) -> Mirror:  # pyrighter: edge
-
     with path.open("rb") as file:
         if os.fstat(file.fileno()).st_mode & 0o077:
             raise PermissionError("mirror config must be private")
