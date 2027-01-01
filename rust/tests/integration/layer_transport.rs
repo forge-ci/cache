@@ -3,6 +3,7 @@ use cachelib::cache_retention::{
 };
 use cachelib::store::{digest_of, FileStore};
 use cachelib::transport::{compress_layer, LayerPull, TransportBlob};
+use cachelib::NormalizedPath;
 use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, BufReader, Cursor, Write};
 use std::net::TcpListener;
@@ -128,7 +129,7 @@ fn pull_resumes_and_rejects_wrong_image() {
         })
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(!cache.path().join(&wrong[7..]).exists());
+    assert!(!NormalizedPath::new(cache.path()).join(&wrong[7..]).exists());
 
     // A valid decoded image must still be rejected if its transport digest differs.
     let fresh = tempfile::tempdir().unwrap();
@@ -143,7 +144,9 @@ fn pull_resumes_and_rejects_wrong_image() {
         })
         .unwrap_err();
     assert_eq!(error.to_string(), "compressed layer digest mismatch");
-    assert!(!fresh.path().join(&digest[7..]).exists());
+    assert!(!NormalizedPath::new(fresh.path())
+        .join(&digest[7..])
+        .exists());
     let error = pull
         .ensure(&digest, image.len() as u64, &bad_transport, |offset| {
             assert_eq!(offset, 0);
@@ -242,7 +245,7 @@ fn sweep_keeps_blobs_referenced_by_pinned_or_leased_sets() {
         .unwrap()
         .unwrap();
     let transport = evict.layers[0].transport.as_ref().unwrap();
-    let blob_store = FileStore::open(root.path().join("layers"));
+    let blob_store = FileStore::open(NormalizedPath::new(root.path()).join("layers"));
     assert!(store
         .get(Some(&scope("pin")), &evict.retention.id)
         .unwrap()
@@ -277,14 +280,13 @@ fn sweep_keeps_blobs_referenced_by_pinned_or_leased_sets() {
 fn benchmark_verified_six_gib_http_pull() {
     use cachelib::layer_store::LayerStore;
     use std::fs::{self, File};
-    use std::path::PathBuf;
     use std::time::Instant;
 
-    let image = PathBuf::from(std::env::var_os("CACHE_BENCH_IMAGE").unwrap());
-    let root = PathBuf::from(std::env::var_os("CACHE_BENCH_STORE").unwrap());
+    let image = NormalizedPath::new(std::env::var_os("CACHE_BENCH_IMAGE").unwrap());
+    let root = NormalizedPath::new(std::env::var_os("CACHE_BENCH_STORE").unwrap());
     let base = std::env::var("CACHE_BENCH_URL").unwrap();
     let size = fs::metadata(&image).unwrap().len();
-    assert!(size >= 6 << 30 && size % (2 << 20) == 0);
+    assert!(size >= 6 << 30 && size.is_multiple_of(2 << 20));
     let digest = digest_of(&image).unwrap();
     let manifest = manifest(digest.clone(), size);
     let set = LayerStore::open(&root)

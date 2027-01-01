@@ -8,12 +8,12 @@
 
 use cachelib::{
     chain_of, for_identity, newest, next_seq, parse_seq, plan_push, plan_restore, seq_name, Key,
-    Kind, Manifest, MAX_DELTA_CHAIN,
+    Kind, Manifest, NormalizedPath, MAX_DELTA_CHAIN,
 };
 use serde_json::Value;
 
 fn corpus() -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let path = NormalizedPath::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("fixtures")
         .join("conformance.json");

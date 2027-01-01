@@ -4,12 +4,12 @@
 
 use cachelib::retention::{apply_sweep, orphan_blobs, plan_sweep};
 use cachelib::store::{digest_of, FileStore};
-use cachelib::{Key, Kind, Manifest};
+use cachelib::{Key, Kind, Manifest, NormalizedPath};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn tempdir(name: &str) -> PathBuf {
-    let base = std::env::temp_dir().join(format!(
+fn tempdir(name: &str) -> NormalizedPath {
+    let base = NormalizedPath::temp_dir().join(format!(
         "cachelib-retention-{}-{}",
         std::process::id(),
         name
@@ -39,7 +39,8 @@ fn publish(
 ) -> Vec<Manifest> {
     let mut published: Vec<Manifest> = Vec::new();
     for seq in seqs {
-        let payload = root.join(format!("{}-{}-{}.bin", key.family, key.platform, seq));
+        let payload =
+            NormalizedPath::new(root).join(format!("{}-{}-{}.bin", key.family, key.platform, seq));
         fs::write(&payload, format!("{identity}:{seq}")).unwrap();
         let parent = if *seq == base || published.is_empty() {
             None
@@ -78,9 +79,12 @@ fn publish(
     published
 }
 
-fn blob(store: &FileStore, manifest: &Manifest) -> PathBuf {
+fn blob(store: &FileStore, manifest: &Manifest) -> NormalizedPath {
     let hex = manifest.digest.trim_start_matches("sha256:");
-    store.root().join("blobs").join("sha256").join(hex)
+    NormalizedPath::new(store.root())
+        .join("blobs")
+        .join("sha256")
+        .join(hex)
 }
 
 #[test]

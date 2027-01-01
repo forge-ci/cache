@@ -16,13 +16,13 @@
 
 use crate::{
     for_identity, is_sha256_digest, newest, next_seq, order, parse_seq, plan_push, plan_restore,
-    Key, Kind, Manifest, ManifestError, PushPlan, RestorePlan, MAX_DELTA_CHAIN,
+    Key, Kind, Manifest, ManifestError, NormalizedPath, PushPlan, RestorePlan, MAX_DELTA_CHAIN,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Take, Write};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// `sha256:<64 hex>` of a file, read in chunks.
 pub fn digest_of(path: &Path) -> Result<String, ManifestError> {
@@ -45,27 +45,27 @@ pub fn digest_of(path: &Path) -> Result<String, ManifestError> {
 /// The filesystem backend: the reference implementation both sides can read.
 #[derive(Debug, Clone)]
 pub struct FileStore {
-    root: PathBuf,
+    root: NormalizedPath,
 }
 
 impl FileStore {
-    pub fn open(root: impl Into<PathBuf>) -> Self {
-        FileStore { root: root.into() }
+    pub fn open(root: impl AsRef<Path>) -> Self {
+        FileStore {
+            root: NormalizedPath::new(root),
+        }
     }
 
     pub fn root(&self) -> &Path {
-        &self.root
+        self.root.as_path()
     }
 
-    fn key_dir(&self, key: &Key) -> PathBuf {
-        let mut path = self.root.clone();
-        for segment in key.prefix().split('/') {
-            path.push(segment);
-        }
-        path
+    fn key_dir(&self, key: &Key) -> NormalizedPath {
+        key.prefix()
+            .split('/')
+            .fold(self.root.clone(), |acc, segment| acc.join(segment))
     }
 
-    fn blob_path(&self, digest: &str) -> PathBuf {
+    fn blob_path(&self, digest: &str) -> NormalizedPath {
         let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
         self.root.join("blobs").join("sha256").join(hex)
     }
@@ -82,9 +82,9 @@ impl FileStore {
         };
         let mut found = Vec::new();
         for entry in reader {
-            let path = entry
-                .map_err(|error| ManifestError(format!("{}: {error}", directory.display())))?
-                .path();
+            let entry = entry
+                .map_err(|error| ManifestError(format!("{}: {error}", directory.display())))?;
+            let path = NormalizedPath::from_dir_entry(&entry);
             let name = match path.file_name().and_then(|name| name.to_str()) {
                 Some(name) => name.to_string(),
                 None => continue,
@@ -148,9 +148,9 @@ impl FileStore {
     pub fn put_blob_stream(&self, digest: &str, mut source: impl Read) -> io::Result<bool> {
         let target = self.checked_blob_path(digest)?;
         let directory = target.parent().expect("blob path has a parent");
-        fs::create_dir_all(directory)?;
+        fs::create_dir_all(&directory)?;
 
-        let mut staging = tempfile::NamedTempFile::new_in(directory)?;
+        let mut staging = tempfile::NamedTempFile::new_in(&directory)?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0; 1 << 20];
         loop {
@@ -194,7 +194,7 @@ impl FileStore {
         Ok(file.take(range.end - range.start))
     }
 
-    fn checked_blob_path(&self, digest: &str) -> io::Result<PathBuf> {
+    fn checked_blob_path(&self, digest: &str) -> io::Result<NormalizedPath> {
         if !is_sha256_digest(digest) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -249,9 +249,9 @@ impl FileStore {
                 }
             };
             for entry in reader {
-                let path = entry
-                    .map_err(|error| ManifestError(format!("{}: {error}", directory.display())))?
-                    .path();
+                let entry = entry
+                    .map_err(|error| ManifestError(format!("{}: {error}", directory.display())))?;
+                let path = NormalizedPath::from_dir_entry(&entry);
                 if path.is_dir() {
                     stack.push(path);
                     continue;

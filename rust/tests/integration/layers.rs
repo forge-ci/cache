@@ -1,5 +1,6 @@
 use cachelib::layer::{LayerManifest, EROFS_MEDIA_TYPE};
 use cachelib::store::FileStore;
+use cachelib::NormalizedPath;
 use std::io::{self, Read};
 use std::sync::Barrier;
 
@@ -49,7 +50,7 @@ fn bad_digest_never_publishes() {
     let error = store.put_blob_stream(DIGEST, &b"bad"[..]).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(
-        std::fs::read_dir(root.path().join("blobs/sha256"))
+        std::fs::read_dir(NormalizedPath::new(root.path()).join("blobs/sha256"))
             .unwrap()
             .count(),
         0
@@ -72,7 +73,7 @@ fn concurrent_writers_publish_once() {
     });
     assert_eq!(published.into_iter().filter(|won| *won).count(), 1);
     assert_eq!(
-        std::fs::read_dir(root.path().join("blobs/sha256"))
+        std::fs::read_dir(NormalizedPath::new(root.path()).join("blobs/sha256"))
             .unwrap()
             .count(),
         1
