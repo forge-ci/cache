@@ -24,6 +24,7 @@ import tempfile
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -43,6 +44,14 @@ def digest_of(path: Path) -> str:
 
 class BlobReader(Protocol):
     def read(self, size: int, /) -> bytes: ...
+
+
+@dataclass(frozen=True)
+class StagedBlob:
+    """A complete, hashed upload that is not in the store yet."""
+
+    path: Path
+    digest: str
 
 
 class FileStore:
@@ -103,8 +112,41 @@ class FileStore:
 
     _blob = blob_path
 
+    def has_layers(self, manifests: list[Manifest]) -> bool:
+        """Whether every layer is here with its full size. Does not hash them."""
+        try:
+            return all(self.blob_path(m.digest).stat().st_size == m.bytes for m in manifests)
+        except FileNotFoundError:
+            return False
+
+    # -- last use ----------------------------------------------------------
+    # The manifest's file time. Publishing sets it, mark_used moves it, and it
+    # survives the loss of the session log. The manifest's content never changes.
+    def _manifest_path(self, manifest: Manifest) -> Path:
+        return self._dir(manifest.key) / f"{manifest.key.tag(manifest.seq)}.json"
+
+    def mark_used(self, manifest: Manifest, seconds: float) -> None:
+        os.utime(self._manifest_path(manifest), (seconds, seconds))
+
+    def last_used(self, manifest: Manifest) -> float:
+        return self._manifest_path(manifest).stat().st_mtime
+
     def receive_blob(self, source: BlobReader, length: int, expected: str | None = None) -> str:
-        """Stream exactly one body to a private inode. Publish only complete content."""
+        with self.staged_blob(source, length, expected) as staged:
+            self.commit_blob(staged)
+            return staged.digest
+
+    def commit_blob(self, staged: StagedBlob) -> None:
+        try:
+            os.link(staged.path, self.blob_path(staged.digest))
+        except FileExistsError:
+            pass  # Same digest, already committed by another writer.
+
+    @contextmanager
+    def staged_blob(
+        self, source: BlobReader, length: int, expected: str | None = None
+    ) -> Iterator[StagedBlob]:
+        """Stream exactly one body to a private inode, dropped unless committed."""
         if length < 0:
             raise ValueError("negative blob length")
         directory = self.root / "blobs" / "sha256"
@@ -124,11 +166,7 @@ class FileStore:
             digest = f"sha256:{sha.hexdigest()}"
             if expected is not None and digest != expected:
                 raise ManifestError(f"layer hashes to {digest}, manifest says {expected}")
-            try:
-                os.link(staged, self.blob_path(digest))
-            except FileExistsError:
-                pass  # Same digest, already committed by another writer.
-            return digest
+            yield StagedBlob(staged, digest)
 
     def put_blob(self, manifest: Manifest, source: str | Path) -> None:
         source = Path(source)

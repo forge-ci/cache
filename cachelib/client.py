@@ -19,15 +19,17 @@ try/except that hides real failures.
 
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import TypedDict
 
+from .fingerprint import Fingerprint
 from .manifest import LayerKind
 from .sessions import ReplayStep, SessionEvent, SessionOp, SessionStatus
 
@@ -53,6 +55,10 @@ class OpenSessionWire(TypedDict):
 class CloseSessionWire(TypedDict):
     outcome: str
     detail: str
+
+
+class PresentWire(TypedDict):
+    fingerprint: str
 
 
 class ReplaySessionWire(TypedDict):
@@ -231,8 +237,13 @@ def _parse_session_summary(raw: object) -> SessionSummary:
     )
 
 
+def _is_true(raw: Mapping[str, object], name: str) -> bool:  # pyrighter: edge
+    return raw.get(name) is True
+
+
 class CacheClient:
-    def __init__(self, base_url: str, timeout: float = 60.0) -> None:
+    def __init__(self, base_url: str, timeout: float = 60.0, token: str = "") -> None:
+        self.token = token
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
@@ -249,10 +260,16 @@ class CacheClient:
         path: str,
         body: bytes | None = None,
         content_type: str = JSON_TYPE,
+        fingerprint: Fingerprint | None = None,
     ) -> bytes:
         request = urllib.request.Request(self.base_url + path, data=body, method=method.value)
         if body is not None:
             request.add_header("Content-Type", content_type)
+        if fingerprint is not None:
+            request.add_header("X-Cache-Fingerprint", fingerprint.digest)
+        if self.token:
+            # Unredirected: a redirect must not carry the token to another host.
+            request.add_unredirected_header("Authorization", f"Bearer {self.token}")
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 return response.read()
@@ -337,12 +354,36 @@ class CacheClient:
             signature=_as_str(payload, "signature"),
         )
 
-    def publish(self, session: str, data: bytes) -> PublishResult:
+    def has(self, session: str, fingerprint: Fingerprint) -> bool:
+        """Whether a restore in SESSION would already give these dependencies.
+
+        Ask before packing. Every failure is a False: a needless upload is cheap,
+        a cache that is wrongly taken for present is not.
+        """
+        body: PresentWire = {"fingerprint": fingerprint.digest}
+        try:
+            payload = self._json(HttpMethod.POST, f"/sessions/{session}/present", body)
+        except (CacheError, OSError, ValueError, http.client.HTTPException):
+            return False
+        return _is_true(payload, "present")
+
+    def publish_if_needed(
+        self, session: str, fingerprint: Fingerprint, pack: Callable[[], bytes]
+    ) -> PublishResult | None:
+        """Publish what PACK returns. None, without calling it, if nothing changed."""
+        if self.has(session, fingerprint):
+            return None
+        return self.publish(session, pack(), fingerprint)
+
+    def publish(
+        self, session: str, data: bytes, fingerprint: Fingerprint | None = None
+    ) -> PublishResult:
         body = self._request(
             HttpMethod.POST,
             f"/sessions/{session}/publish",
             data,
             content_type="application/octet-stream",
+            fingerprint=fingerprint,
         )
         payload = _as_object_map(json.loads(body or b"{}"), "publish response")
         return PublishResult(

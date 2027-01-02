@@ -112,6 +112,13 @@ token with full access, but not together with a policy. Without either, the
 server listens on loopback only. Format and rules:
 [docs/design.md](docs/design.md#access-control).
 
+## Skipping an unchanged upload
+
+A publisher can ask whether the cache already holds its dependencies, before it
+packs anything. `publish_if_needed` in `cachelib/client.py` does it with a
+fingerprint of the lockfile, toolchain, target and build settings. Any doubt
+means an upload. See [docs/design.md](docs/design.md#upload-once-reuse-while-in-use).
+
 ## EROFS layer transport
 
 Rust publishers use `LayerStore::publish` with an ordered set of soldrix
@@ -140,9 +147,10 @@ administrative decision, never something a publish waits on.
     curl -s -XPOST localhost:8787/sweep -d '{"keep":1,"dry_run":false}'
 
     # or let the server do it on a timer, next to the store it is bounding
-    uv run cache_server.py --sweep-interval 3600 --sweep-keep 2
+    uv run cache_server.py --sweep-interval 3600 --sweep-keep 2 --sweep-max-idle-days 7
 
-Eviction is **chain-granular**: the newest N chains survive per identity, a
+Eviction is **chain-granular**: a chain that nobody restored or published for 7
+days goes, even the newest. Of the others the newest N survive per identity, a
 protected digest keeps its whole chain, and the size cap drops whole chains
 oldest-first. Dropping a middle entry would orphan its deltas — the failure this
 whole design exists to remove — so a chain bigger than the cap is kept whole.

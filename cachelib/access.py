@@ -119,7 +119,7 @@ class Credential:
     grant: Grant
 
 
-def _token_digest(token: str) -> bytes:
+def token_digest(token: str) -> bytes:
     return hashlib.sha256(token.encode("utf-8", "surrogateescape")).digest()
 
 
@@ -140,7 +140,7 @@ class AccessPolicy:
             return self.anonymous
         if not authorization.startswith(_BEARER):
             return None
-        presented = _token_digest(authorization.removeprefix(_BEARER))
+        presented = token_digest(authorization.removeprefix(_BEARER))
         found: Grant | None = None
         # No early exit: the time must not depend on which credential matched.
         for credential in self.credentials:
@@ -155,7 +155,7 @@ def single_token_policy(token: str) -> AccessPolicy:
     everything = Grant("single token" if token else "anonymous", Access.ADMIN)
     if not token:
         return AccessPolicy(anonymous=everything)
-    return AccessPolicy(credentials=(Credential(_token_digest(token), everything),))
+    return AccessPolicy(credentials=(Credential(token_digest(token), everything),))
 
 
 def load_policy(path: Path) -> AccessPolicy:
@@ -253,4 +253,5 @@ __all__ = [
     "Scope",
     "load_policy",
     "single_token_policy",
+    "token_digest",
 ]

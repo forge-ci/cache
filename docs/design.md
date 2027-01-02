@@ -118,9 +118,10 @@ operations of the same store.
    (`native_cache_identity.py` in obs-studio is the current candidate) or a
    producer will publish under an identity no consumer computes. This is the
    reason the integration surface is setup-soldr and not this CLI: see below.
-4. **Retention.** Implemented (`cachelib/retention.py`, `cachelib/retention.rs`)
+4. **Retention.** Implemented (`cachelib/retention.py`, `rust/src/retention.rs`)
    and reachable from both front doors — `cachectl.py prune [--all]` and
-   `POST /sweep` — dry by default. Eviction is chain-granular: the newest N chains
+   `POST /sweep` — the latter dry by default. Eviction is chain-granular: a chain
+   unused for 7 days goes, then the newest N chains
    survive per identity, a protected digest keeps its whole chain, and the size cap
    drops whole chains oldest-first. The timer lives with the store
    (`cache_server.py --sweep-interval`), never in a publish path, and a failed
@@ -267,6 +268,43 @@ token_sha256 = "<64 hex digits>"
 deletion included. It cannot be combined with `--access-policy`; the server
 refuses to start, so a forgotten variable cannot widen the policy. With neither,
 requests are not checked, and the server listens on a loopback address only.
+
+## Upload once, reuse while in use
+
+**A chain lives for 7 days after its last use**, the newest of its identity too.
+
+- A use is a publish, a restore that finds every layer, or a skipped upload (see
+  below). Refused requests and misses do not count. With a mirror, neither does a
+  restore whose layers have to be fetched from it first.
+- The server's clock decides. The last use is the file time of the manifest, so it
+  survives the loss of `sqlite.db`, and `cachectl.py prune` sees it too.
+- The limit applies before the keep count and the size cap. Set it with
+  `--sweep-max-idle-days` (timer), `max_idle_s` (`POST /sweep`, `null` = off) or
+  `--max-idle-days` (`cachectl.py prune`).
+- The server never sweeps a chain that an open session restored in the last 24
+  hours, whatever the keep count or the size cap says. `cachectl.py prune` does
+  not know the sessions. Use `POST /sweep` on a store that is being served.
+
+**An upload is skipped when the dependencies did not change.** The publisher
+computes a `Fingerprint` from the lockfile, the toolchain, the target and the
+build settings, and asks `POST /sessions/{id}/present` before it packs anything:
+
+```python
+inputs = DependencyInputs(lockfile, toolchain, target, (Setting("profile", "release"),))
+cache.publish_if_needed(session, Fingerprint.of(inputs), pack)
+```
+
+- The answer is yes only if a restore in this session would give exactly that
+  content now: same key, same identity, the newest chain, all layers there with
+  their full size. Anything else, and every error, is a no.
+- Sizes are checked, hashes are not, because hashing gigabytes would outlast the
+  client's timeout.
+- A fingerprint is a claim by whoever published. It is as trustworthy as the
+  publish tokens of that key.
+- Uploads with the same fingerprint at the same time give one entry. The later
+  ones are dropped and get a 200 with the first one's sequence and digest. The
+  same happens to bytes identical to the newest entry.
+- Fingerprints are kept in `sqlite.db`. Without it the next publish uploads again.
 
 ## Integration: setup-soldr is the only entry point
 

@@ -14,11 +14,14 @@ the newest tip's ancestors reach back to the first base.
 The invariants:
 
 1. **A survivor is never orphaned.** Every kept chain is kept from its base.
-2. **The newest chain per identity always survives**, so a key can restart
+2. **The newest chain per identity survives `keep` and the size cap**, so a key can restart
    cheaply; the newest full base is inside it by construction.
 3. **A protected digest keeps its whole chain.** The run that just published
    passes its own writes, so a sweep can never evict the cache it just produced.
-4. **Blobs are shared.** The blob store is content addressed and global, so a
+4. **A chain nobody uses goes, the newest too.** Past the idle limit, measured
+   from its last restore or publish, a chain is removed whatever `keep` says. A
+   chain counts as used when any of its layers is.
+5. **Blobs are shared.** The blob store is content addressed and global, so a
    blob is deleted only when no surviving manifest anywhere still names it — one
    key's sweep must never break another key's entry.
 """
@@ -26,10 +29,43 @@ The invariants:
 from __future__ import annotations
 
 import threading
+import time
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from typing import TypedDict
 
 from .manifest import FULL, Key, Manifest, order
+
+DEFAULT_MAX_IDLE_S = 7 * 24 * 3600
+
+
+@dataclass(frozen=True)
+class IdleLimit:
+    """Chains unused for more than `max_idle` seconds go. `last_used` is by sequence.
+
+    An entry without a last use counts as used now: unknown must not delete.
+    """
+
+    now: float
+    max_idle: float
+    last_used: Mapping[int, float]
+
+    def __post_init__(self) -> None:
+        if self.max_idle <= 0:
+            raise ValueError("the idle limit must be positive")
+
+    def expired(self, chain: Chain) -> bool:
+        last = max(self.last_used.get(layer.seq, self.now) for layer in chain.layers)
+        return self.now - last > self.max_idle
+
+
+@dataclass(frozen=True)
+class SweepGuard:
+    """What a live server adds: its index lock, and the chains being restored now."""
+
+    lock: AbstractContextManager[object] = field(default_factory=nullcontext)
+    in_use: Callable[[], set[str]] = set
 
 
 class KeptEntryWire(TypedDict):
@@ -152,8 +188,9 @@ def plan_sweep(
     keep: int = 2,
     max_bytes: int | None = None,
     protect: set[str] | None = None,
+    idle: IdleLimit | None = None,
 ) -> SweepPlan:
-    """Decide which chains of KEY survive: the newest KEEP per identity, then MAX_BYTES.
+    """Decide which chains of KEY survive: IDLE, the newest KEEP per identity, then MAX_BYTES.
 
     `protect` holds digests that must survive regardless — the run that just
     published passes its own writes so a sweep can never evict the cache it just
@@ -186,12 +223,22 @@ def plan_sweep(
     # whole chain: evicting "the oldest entries" would strip a surviving delta of
     # its base and turn a hit into a silent miss.
     surviving: dict[str, list[int]] = {}
+    pinned_chains: dict[str, set[int]] = {identity: set() for identity in by_identity}
     for identity, chains in by_identity.items():
-        newest_first = list(reversed(chains))
         keep_these: list[int] = []
-        for index, chain in enumerate(newest_first):
-            original = len(chains) - 1 - index
+        # Position among the chains that are not expired: an expired one must
+        # not use up a place of `keep`.
+        index = -1
+        for original in reversed(range(len(chains))):
+            chain = chains[original]
             pinned = any(layer.digest in protected for layer in chain.layers)
+            if idle is not None and not pinned and idle.expired(chain):
+                for layer in chain.layers:
+                    evicted[layer.seq] = layer
+                continue
+            index += 1
+            if pinned:
+                pinned_chains[identity].add(original)
             if index < keep or pinned:
                 keep_these.append(original)
                 reason = (
@@ -208,13 +255,15 @@ def plan_sweep(
     # Optional size cap: drop the oldest whole chains until it fits. The newest
     # chain of an identity is never dropped, even if it alone exceeds the cap --
     # an oversized cache that works beats a store that cannot restore anything.
+    # A protected chain is not dropped either: something is using it.
     if max_bytes is not None:
         total = sum(manifest.bytes for manifest in survivors.values())
         while total > max_bytes:
             candidates = [
-                (identity, indices[-1])
+                (identity, index)
                 for identity, indices in surviving.items()
-                if len(indices) > 1
+                for index in indices[1:]
+                if index not in pinned_chains[identity]
             ]
             if not candidates:
                 break
@@ -246,24 +295,47 @@ def sweep_all(
     protect: set[str] | None = None,
     dry_run: bool = True,
     keys: list[Key] | None = None,
+    max_idle: float | None = DEFAULT_MAX_IDLE_S,
+    clock: Callable[[], float] = time.time,
+    guard: SweepGuard | None = None,
 ) -> list[SweepReport]:
     """Sweep every key in the store and return one report per key.
 
     This is the scheduled entry point: a sweep is an administrative decision made
     on a timer, never something a publish waits for. `dry_run` defaults to True so
     an operator (or a new caller) has to ask for deletion explicitly.
+
+    `guard` is for a store that is serving: the lock is taken for one key at a
+    time, and what is in use is asked again under it.
     """
+    guard = guard or SweepGuard()
     reports: list[SweepReport] = []
     for key in keys if keys is not None else store.keys():
-        entries = store.entries(key)
-        if not entries:
-            continue
-        plan = plan_sweep(entries, key, keep=keep, max_bytes=max_bytes, protect=protect)
-        # Report every key that has entries, even when nothing is evicted: an
-        # operator running a sweep wants the map of the store, not only the keys
-        # that happened to change today.
-        reports.append(apply_sweep(store, plan, dry_run=dry_run))
+        with guard.lock:
+            entries = store.entries(key)
+            if not entries:
+                continue
+            plan = plan_sweep(
+                entries,
+                key,
+                keep=keep,
+                max_bytes=max_bytes,
+                protect=(protect or set()) | guard.in_use(),
+                idle=idle_limit(store, entries, max_idle, clock()),
+            )
+            # Report every key that has entries, even when nothing is evicted: an
+            # operator running a sweep wants the map of the store, not only the keys
+            # that happened to change today.
+            reports.append(apply_sweep(store, plan, dry_run=dry_run))
     return reports
+
+
+def idle_limit(
+    store, entries: list[Manifest], max_idle: float | None, now: float
+) -> IdleLimit | None:
+    if max_idle is None:
+        return None
+    return IdleLimit(now, max_idle, {entry.seq: store.last_used(entry) for entry in entries})
 
 
 class SweepScheduler:
@@ -287,6 +359,9 @@ class SweepScheduler:
         max_bytes: int | None = None,
         dry_run: bool = False,
         log=None,
+        max_idle: float | None = DEFAULT_MAX_IDLE_S,
+        clock: Callable[[], float] = time.time,
+        guard: SweepGuard | None = None,
     ) -> None:
         if interval_s <= 0:
             raise ValueError("interval_s must be positive")
@@ -297,6 +372,9 @@ class SweepScheduler:
         self.keep = keep
         self.max_bytes = max_bytes
         self.dry_run = dry_run
+        self.max_idle = max_idle
+        self.clock = clock
+        self.guard = guard
         self.log = log or (lambda message: None)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -307,7 +385,13 @@ class SweepScheduler:
         """Sweep every key once. Never raises: a broken sweep must not kill the timer."""
         try:
             reports = sweep_all(
-                self.store, keep=self.keep, max_bytes=self.max_bytes, dry_run=self.dry_run
+                self.store,
+                keep=self.keep,
+                max_bytes=self.max_bytes,
+                dry_run=self.dry_run,
+                max_idle=self.max_idle,
+                clock=self.clock,
+                guard=self.guard,
             )
             self.runs += 1
             evicted = sum(len(report.evicted) for report in reports)

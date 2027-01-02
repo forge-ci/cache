@@ -10,6 +10,7 @@ Deployment 2 of `docs/design.md`. The server decides; the client transfers.
     GET  /sessions/{id}                 session + events
     GET  /sessions?repo=&limit=         recent sessions
     POST /sessions/{id}/restore         plan a restore    -> {hit, layers[], signature}
+    POST /sessions/{id}/present         is this fingerprint stored already -> {present}
     POST /sessions/{id}/publish         upload layer bytes -> {kind, seq, digest}
     GET  /blobs/{digest}                the bytes a restore named, digest-checked
     POST /sessions/{id}/close           seal it           -> {status}
@@ -35,6 +36,7 @@ import os
 import re
 import sys
 import threading
+import time
 import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -52,16 +54,26 @@ from cachelib.access import (
     load_policy,
     single_token_policy,
 )
-from cachelib.chain import plan_push, plan_restore
+from cachelib.chain import RestorePlan, plan_push, plan_restore
+from cachelib.fingerprint import Fingerprint
 from cachelib.manifest import Key, LayerKind, Manifest, ManifestError
-from cachelib.retention import SweepReport, SweepReportWire, SweepScheduler, sweep_all
+from cachelib.retention import (
+    DEFAULT_MAX_IDLE_S,
+    SweepGuard,
+    SweepReport,
+    SweepReportWire,
+    SweepScheduler,
+    sweep_all,
+)
 from cachelib.sessions import (
+    EventOutcome,
     ReplayStep,
     ReplayStepWire,
     Session,
     SessionEvent,
     SessionEventWire,
     SessionLog,
+    SessionOp,
     SessionStatus,
     publish_signature,
     record_publish,
@@ -84,6 +96,7 @@ class RouteName(Enum):
     SESSION = "session"
     RESTORE = "restore"
     PUBLISH = "publish"
+    PRESENT = "present"
     CLOSE = "close"
     REPLAY = "replay"
     BLOB = "blob"
@@ -96,6 +109,9 @@ MAX_PUBLISH_BYTES = get_env_int(EnvKey.CACHECTL_MAX_PUBLISH_BYTES, 8 << 30)
 # A refused body up to this size is read and dropped, so that the client gets the
 # answer. For a larger one the connection is closed.
 MAX_DRAIN_BYTES = 1 << 20
+# A session that restored and was never closed is taken for dead after this long.
+# Until then a sweep leaves its chain alone.
+RUNNING_RESTORE_S = 24 * 3600
 
 
 class WireSerializable(Protocol):
@@ -154,6 +170,10 @@ class PublishWire(TypedDict):
     digest: str
     bytes: int
     signature: str
+
+
+class PresentWire(TypedDict):
+    present: bool
 
 
 class SweepWire(TypedDict):
@@ -317,6 +337,14 @@ class PublishResponse:
 
 
 @dataclass(frozen=True)
+class PresentResponse:
+    present: bool
+
+    def to_wire(self) -> PresentWire:
+        return {"present": self.present}
+
+
+@dataclass(frozen=True)
 class SweepResponse:
     dry_run: bool
     keys: int
@@ -397,6 +425,7 @@ class SweepRequest:
     max_bytes: int | None
     protect: frozenset[str]
     dry_run: bool
+    max_idle_s: int | None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> SweepRequest:
@@ -427,6 +456,7 @@ class SweepRequest:
             max_bytes=max_bytes,
             protect=protect,
             dry_run=bool(raw.get("dry_run", True)),
+            max_idle_s=_positive_or_null(raw, "max_idle_s", DEFAULT_MAX_IDLE_S),
         )
 
 
@@ -453,6 +483,17 @@ class ReplayRequest:
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> ReplayRequest:
         return cls(dry_run=bool(raw.get("dry_run", True)))
+
+
+def _positive_or_null(  # pyrighter: edge
+    raw: Mapping[str, object], field_name: str, default: int
+) -> int | None:
+    value = raw.get(field_name, default)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{field_name} must be a positive integer or null")
+    return value
 
 
 def _optional_str(raw: Mapping[str, object], field_name: str) -> str:
@@ -488,7 +529,9 @@ class State:
         db_path: Path,
         mirror: ChunkMirror | None = None,
         policy: AccessPolicy | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
+        self.clock = clock
         # No explicit policy means CACHECTL_TOKEN decides, so that an embedder
         # that forgets the argument does not drop a configured token.
         self.policy = (
@@ -497,12 +540,29 @@ class State:
         self.store_root = store_root
         self.db_path = db_path
         self.mirror = mirror
-        self.publish_lock = threading.Lock()
+        # Held while entries are added, chosen for a restore, or swept, so a sweep
+        # sees each of them either not yet or completely.
+        self.index_lock = threading.Lock()
         # Fixed stripes bound lock count, even for arbitrary unknown digests.
         self.restore_locks = [threading.Lock() for _ in range(64)]
 
     def log(self) -> SessionLog:
-        return SessionLog(self.db_path)
+        return SessionLog(self.db_path, self.clock)
+
+    def sweep_guard(self) -> SweepGuard:
+        return SweepGuard(lock=self.index_lock, in_use=self._restoring)
+
+    def _restoring(self) -> set[str]:
+        with self.log() as log:
+            return log.restoring(self.clock() - RUNNING_RESTORE_S)
+
+    def mark_used(self, manifest: Manifest) -> None:
+        try:
+            self.store().mark_used(manifest, self.clock())
+        except OSError as error:
+            # Another user's file, for example. The entry may expire early, but
+            # the request itself succeeded.
+            print(f"cache-server: cannot record a use: {error.strerror}", file=sys.stderr)
 
     def store(self) -> FileStore:
         return FileStore(self.store_root)
@@ -684,8 +744,12 @@ class Handler(BaseHTTPRequestHandler):
         session_id = match["id"]
         with self.state.log() as log:
             session = self._open_session(log, session_id)
-            plan = plan_restore(self.state.store().entries(session.key), session.identity)
-            record_restore(log, session_id, plan)
+            store = self.state.store()
+            with self.state.index_lock:
+                plan = plan_restore(store.entries(session.key), session.identity)
+                record_restore(log, session_id, plan)
+                if plan.tip is not None and store.has_layers(plan.layers):
+                    self.state.mark_used(plan.tip)
             layers = tuple(
                 RestoreLayerResponse(
                     seq=layer.seq,
@@ -707,6 +771,39 @@ class Handler(BaseHTTPRequestHandler):
             ),
         )
 
+    def post_present(self, match: re.Match[str], _query: QueryParams) -> None:
+        """Would a restore in this session already give these dependencies?"""
+        session_id = match["id"]
+        fingerprint = Fingerprint(_optional_str(self._json_body(), "fingerprint"))
+        with self.state.log() as log:
+            session = self._open_session(log, session_id)
+            store = self.state.store()
+            with self.state.index_lock:
+                plan = plan_restore(store.entries(session.key), session.identity)
+                present = self._holds(log, session, plan, fingerprint)
+                if present and plan.tip is not None:
+                    # The caller now skips its upload, so this stands for one.
+                    self.state.mark_used(plan.tip)
+            log.append(
+                session_id,
+                SessionOp.PRESENT,
+                outcome=EventOutcome.OK if present else EventOutcome.MISS,
+                detail=fingerprint.digest,
+            )
+        self._send(200, PresentResponse(present))
+
+    def _holds(
+        self, log: SessionLog, session: Session, plan: RestorePlan, fingerprint: Fingerprint
+    ) -> bool:
+        """Only the chain a restore would pick counts, and only with all its bytes."""
+        return (
+            plan.hit
+            and log.has_fingerprint(
+                session.key, session.identity, restore_signature(plan), fingerprint
+            )
+            and self.state.store().has_layers(plan.layers)
+        )
+
     def post_publish(self, match: re.Match[str], _query: QueryParams) -> None:
         session_id = match["id"]
         with self.state.log() as log:
@@ -716,41 +813,70 @@ class Handler(BaseHTTPRequestHandler):
             length = self._content_length()
             if not length:
                 raise ValueError("publish needs the layer bytes as the request body")
+            header = self.headers.get("X-Cache-Fingerprint")
+            fingerprint = Fingerprint(header) if header is not None else None
             store = self.state.store()
             self.body_read = True
-            digest = store.receive_blob(self.rfile, length)
-            # Only sequence assignment and local manifest publication are serialized.
-            with self.state.publish_lock:
-                plan = plan_push(store.entries(session.key), session.key, session.identity)
-                manifest = Manifest(
-                    key=session.key,
-                    seq=plan.seq,
-                    identity=session.identity,
-                    kind=plan.kind,
-                    parent=plan.parent.digest if plan.parent else None,
-                    digest=digest,
-                    bytes=length,
-                    created_at=session.started_at,
-                    ref=session.ref,
-                    source_sha=session.sha,
-                    run_id=session.run_id,
+            with store.staged_blob(self.rfile, length) as staged, self.state.index_lock:
+                # The blob is committed under the lock, with its manifest. Before
+                # that a sweep could delete it again as unreferenced.
+                entries = store.entries(session.key)
+                current = plan_restore(entries, session.identity)
+                tip = current.tip
+                stored = tip is not None and (
+                    (tip.digest == staged.digest and store.has_layers(current.layers))
+                    or (fingerprint is not None and self._holds(log, session, current, fingerprint))
                 )
-                store.put_manifest(manifest)
-            record_publish(log, session_id, plan, manifest)
-        if self.state.mirror is not None:
+                if tip is not None and stored:
+                    manifest = tip
+                    signature = restore_signature(current)
+                    log.append(
+                        session_id,
+                        SessionOp.PRESENT,
+                        seq=tip.seq,
+                        digest=tip.digest,
+                        detail="already stored; upload dropped",
+                    )
+                else:
+                    plan = plan_push(entries, session.key, session.identity, digest=staged.digest)
+                    manifest = Manifest(
+                        key=session.key,
+                        seq=plan.seq,
+                        identity=session.identity,
+                        kind=plan.kind,
+                        parent=plan.parent.digest if plan.parent else None,
+                        digest=staged.digest,
+                        bytes=length,
+                        created_at=session.started_at,
+                        ref=session.ref,
+                        source_sha=session.sha,
+                        run_id=session.run_id,
+                    )
+                    store.commit_blob(staged)
+                    store.put_manifest(manifest)
+                    record_publish(log, session_id, plan, manifest)
+                    signature = publish_signature(plan)
+                    current = plan_restore([*entries, manifest], session.identity)
+                self.state.mark_used(manifest)
+                if fingerprint is not None:
+                    log.record_fingerprint(
+                        session.key, session.identity, restore_signature(current), fingerprint
+                    )
+        if self.state.mirror is not None and not stored:
+            digest = manifest.digest
             try:
                 self.state.mirror.publish(store.blob_path(digest), digest)
             except OSError:
                 # Do not log backend URLs or credentials.
                 print(f"cache-server: mirror publish failed for {digest}", file=sys.stderr)
         self._send(
-            201,
+            200 if stored else 201,
             PublishResponse(
                 kind=manifest.kind,
                 seq=manifest.seq,
                 digest=manifest.digest,
                 bytes=manifest.bytes,
-                signature=publish_signature(plan),
+                signature=signature,
             ),
         )
 
@@ -758,7 +884,8 @@ class Handler(BaseHTTPRequestHandler):
         """Bound the store: the scheduled sweep, on demand.
 
         Defaults to a dry run on purpose -- deletion is an administrative decision
-        and a caller that wants it has to say so. A sweep never blocks a publish.
+        and a caller that wants it has to say so. Restores and publishes wait
+        while one key is swept, never for the whole store.
         """
         req = SweepRequest.from_mapping(self._json_body())
         reports = sweep_all(
@@ -767,6 +894,9 @@ class Handler(BaseHTTPRequestHandler):
             max_bytes=req.max_bytes,
             protect=set(req.protect),
             dry_run=req.dry_run,
+            max_idle=req.max_idle_s,
+            clock=self.state.clock,
+            guard=self.state.sweep_guard(),
         )
         self._send(
             200,
@@ -954,6 +1084,13 @@ ROUTES: tuple[Route, ...] = (
     ),
     Route(
         HttpMethod.POST,
+        RouteName.PRESENT,
+        re.compile(_SESSION + "/present$"),
+        Access.READ,
+        Handler.post_present,
+    ),
+    Route(
+        HttpMethod.POST,
         RouteName.CLOSE,
         re.compile(_SESSION + "/close$"),
         Access.READ,
@@ -1053,6 +1190,13 @@ def main() -> int:
         help="chains to keep per identity when the timer sweeps",
     )
     parser.add_argument(
+        "--sweep-max-idle-days",
+        type=float,
+        default=DEFAULT_MAX_IDLE_S / 86400,
+        help="the timer drops chains not restored or published for this long, the newest "
+        "of an identity too (0 = no limit)",
+    )
+    parser.add_argument(
         "--sweep-dry-run",
         action="store_true",
         help="log what the timer would delete without deleting it",
@@ -1082,10 +1226,12 @@ def main() -> int:
             keep=args.sweep_keep,
             dry_run=args.sweep_dry_run,
             log=lambda message: print(message, flush=True),
+            max_idle=args.sweep_max_idle_days * 86400 if args.sweep_max_idle_days > 0 else None,
+            guard=state.sweep_guard(),
         ).start()
         print(
             f"cache-server: sweep every {args.sweep_interval}s "
-            f"(keep={args.sweep_keep}, dry_run={args.sweep_dry_run})",
+            f"(keep={args.sweep_keep}, max_idle_days={args.sweep_max_idle_days}, dry_run={args.sweep_dry_run})",
             flush=True,
         )
     host, port = server.server_address[:2]
