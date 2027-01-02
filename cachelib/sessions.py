@@ -23,12 +23,14 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import TypedDict
 
+from .access import Access
 from .chain import PushPlan, RestorePlan, plan_push, plan_restore
 from .manifest import Key, Manifest
 from .store import FileStore
@@ -117,6 +119,10 @@ CREATE TABLE IF NOT EXISTS session (
     job         TEXT NOT NULL DEFAULT '',
     started_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS session_access (
+    session_id  TEXT PRIMARY KEY,
+    access      TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS event (
     session_id  TEXT NOT NULL,
     ordinal     INTEGER NOT NULL,
@@ -185,6 +191,8 @@ class Session:
     job: str
     started_at: str
     status: SessionStatus
+    # What the token that opened it could do. It limits the session for good.
+    access: Access
 
     @property
     def closed(self) -> bool:
@@ -223,6 +231,7 @@ class SessionLog:
         sha: str = "",
         run_id: str = "",
         job: str = "",
+        access: Access = Access.READ,
     ) -> Session:
         session_id = uuid.uuid4().hex
         started = now()
@@ -242,7 +251,11 @@ class SessionLog:
                 started,
             ),
         )
-        return Session(session_id, key, identity, ref, sha, run_id, job, started, OPEN)
+        self._db.execute(
+            "INSERT INTO session_access (session_id, access) VALUES (?,?)",
+            (session_id, access.to_wire()),
+        )
+        return Session(session_id, key, identity, ref, sha, run_id, job, started, OPEN, access)
 
     def append(
         self,
@@ -321,19 +334,40 @@ class SessionLog:
             row["job"],
             row["started_at"],
             self._status(session_id),
+            self._access(session_id),
         )
 
-    def sessions(self, repo: str | None = None, limit: int = 100) -> list[Session]:
+    def sessions(
+        self,
+        repo: str | None = None,
+        limit: int = 100,
+        visible: Callable[[Key], bool] = lambda _key: True,
+    ) -> list[Session]:
+        """The newest sessions, at most `limit` of those that `visible` accepts."""
+        columns = "SELECT id, repo, family, platform FROM session"
+        newest_first = "ORDER BY started_at DESC"
         if repo is None:
-            rows = self._db.execute(
-                "SELECT id FROM session ORDER BY started_at DESC LIMIT ?", (limit,)
-            ).fetchall()
+            rows = self._db.execute(f"{columns} {newest_first}")
         else:
-            rows = self._db.execute(
-                "SELECT id FROM session WHERE repo = ? ORDER BY started_at DESC LIMIT ?",
-                (repo, limit),
-            ).fetchall()
-        return [s for s in (self.get(row["id"]) for row in rows) if s is not None]
+            rows = self._db.execute(f"{columns} WHERE repo = ? {newest_first}", (repo,))
+        found: list[Session] = []
+        for session_id, owner_and_name, family, platform in rows:
+            if len(found) == limit:
+                break
+            if not visible(Key(owner_and_name, family, platform)):
+                continue
+            session = self.get(session_id)
+            if session is not None:
+                found.append(session)
+        return found
+
+    def _access(self, session_id: str) -> Access:
+        row = self._db.execute(
+            "SELECT access FROM session_access WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        # Sessions from before access levels were opened by the single token,
+        # which could do everything, so only such a token may continue them.
+        return Access.ADMIN if row is None else Access.parse(row[0])
 
     def _status(self, session_id: str) -> SessionStatus:
         row = self._db.execute(

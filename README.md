@@ -92,6 +92,26 @@ The CLI and the service are two front doors onto one store, and
 restored (byte-identical) by the service, a chain published by the service is
 listed and planned by the CLI, and both agree on what an identity miss is.
 
+## Who may read and publish
+
+Whoever can publish to a key decides what later builds unpack, so the server
+separates `read`, `publish` and `admin` access:
+
+    uv run cache_server.py --access-policy /etc/cachectl/policy.toml ...
+
+| Who | Access | Scope |
+|---|---|---|
+| release runs on `main` | `publish` | the repository's release family only |
+| other jobs of our own repositories, including merge queue and same-repository pull requests | at most `read` | the families they need |
+| pull requests from forks | none: no token | |
+| the operator who runs sweeps | `admin` | the whole store |
+
+The policy file maps the SHA-256 of each token to an access level and to the
+repositories and families it covers. `CACHECTL_TOKEN` alone still works as one
+token with full access, but not together with a policy. Without either, the
+server listens on loopback only. Format and rules:
+[docs/design.md](docs/design.md#access-control).
+
 ## EROFS layer transport
 
 Rust publishers use `LayerStore::publish` with an ordered set of soldrix

@@ -26,10 +26,11 @@ it does. That is the defect this system exists to remove.
 
 ## What this system does differently
 
-- **Publishing is not privileged.** Any run may publish, because a publish is an
-  append-only write to a per-key sequence, not a mutation of a shared namespace.
-  A merge-queue run that produces a good cache publishes it; the next run of the
-  same identity restores it.
+- **Publishing is not tied to a branch.** A publish is an append-only write to a
+  per-key sequence, so a merge-queue run can publish too, and the next run of the
+  same identity restores it. It does need `publish` access to that key: the next
+  restore takes the newest entry, so whoever can publish decides what a later
+  build unpacks. See [Access control](#access-control).
 - **Nothing is evicted by policy.** Entries are immutable and addressed by
   sequence. Retention is a separate, explicit sweep (`keep N newest per key`,
   plus a size cap), never a side effect of someone else's publish.
@@ -186,6 +187,87 @@ This is the prototype orchestration plane that `docs/design.md` defers the
 "does it need a database" question to (issue #1): the store path stays
 distributed, the orchestration path is allowed a local, rebuildable log.
 
+## Access control
+
+A build unpacks what it restores. Whoever can publish to a key can therefore put
+code into every later build that reads the key, and a pull request must never be
+able to do that to a release.
+
+| Access | Allows |
+|---|---|
+| `read` | open a session, restore, download the layers, close, replay, `GET /health` |
+| `publish` | `read`, and add layers |
+| `admin` | everything in the store: `POST /sweep`, `GET /layer-blobs/...`, any route not listed in the code |
+
+Give the tokens out like this:
+
+| Who | Access | Scope |
+|---|---|---|
+| release runs on `main` | `publish` | the repository's release family only |
+| other jobs of our own repositories, including merge queue and same-repository pull requests | at most `read` | the families they need |
+| pull requests from forks | none: no token | |
+| the operator who runs sweeps | `admin` | the whole store |
+
+The server cannot see what kind of job holds a token. This table is true only if
+the secrets are stored that way: keep the publish token in a GitHub environment
+that only `main` can use, and never in a repository or organization secret.
+
+### The policy file
+
+`cache_server.py --access-policy FILE` reads a TOML file once at startup:
+
+```toml
+[[grant]]
+label = "soldr release on main"
+access = "publish"
+token_sha256 = "<64 hex digits>"
+scopes = [{ repo = "forge-ci/soldr", family = "release" }]
+
+[[grant]]
+label = "forge jobs"
+access = "read"
+token_sha256 = "<64 hex digits>"
+scopes = [{ repo = "forge-ci/*", family = "*" }]
+
+[[grant]]
+label = "operator"
+access = "admin"
+token_sha256 = "<64 hex digits>"
+```
+
+- The file holds digests, so a leaked file gives no access. The digests are not
+  salted: use random tokens (`openssl rand -hex 32`), never a chosen password.
+  Get the digest with `printf %s "$TOKEN" | sha256sum`.
+- `*` stands for a whole name. Partial patterns are refused, and so is a pattern
+  for the owner.
+- `read` and `publish` need scopes. `admin` covers the whole store and takes none.
+- The server does not start if the file is missing, unreadable, malformed,
+  writable by group or others, or owned by someone other than root or the
+  server's user.
+- To add or revoke a token, edit the file and restart the server.
+
+### Rules
+
+- Every route declares its access in the `ROUTES` table. Anything else needs
+  `admin`.
+- 401 means no valid token. 403 means a valid token without the access or the
+  scope.
+- A session keeps the access of the token that opened it. One opened by a reader
+  never publishes, whoever continues it, and a reader cannot restore in, close or
+  otherwise write to a publisher's session.
+- `GET /blobs/{digest}` answers a scoped token only if an entry in its scope names
+  the digest. Otherwise it says 404, as for a digest that does not exist.
+- `GET /layer-blobs/{digest}` has no such check, because the server does not know
+  which repository a Rust `LayerStore` blob belongs to. So it needs `admin`.
+- `GET /health` shows any reader the store path and the number of keys.
+
+### Without a policy file
+
+`CACHECTL_TOKEN` alone works as before: one token that can do everything,
+deletion included. It cannot be combined with `--access-policy`; the server
+refuses to start, so a forgotten variable cannot widen the policy. With neither,
+requests are not checked, and the server listens on a loopback address only.
+
 ## Integration: setup-soldr is the only entry point
 
 Rust projects do not call `cachectl.py`. They do not pin a CLI, template a
@@ -202,7 +284,7 @@ computed, not passed.
 | key (`repo`, `family`, `platform`) | setup-soldr, from the event, the runner and the input family |
 | `identity` | setup-soldr, from the same native toolchain identity it already captures (`native_cache_identity.py`) |
 | restore/publish timing | setup-soldr's existing main/post phases |
-| publish permission | the GitHub App installation token, not a per-repo secret |
+| publish permission | the server's access policy, from the job's token |
 | retention, chain length, base cuts | the store's policy (`MAX_DELTA_CHAIN`), never a workflow input |
 
 ### The API extension
@@ -227,9 +309,8 @@ Why these three and no more:
   ref — including `merge_group`. That is the entire point: under GitHub's rules
   a merge-queue run can never fill the Actions cache, so a tier that only
   publishes from master reproduces the bug we are removing.
-- **Publishing is unprivileged**, so `auto` is safe: an entry is an append-only
-  sequence, so a wrong or useless publish costs store space (bounded by
-  retention) and never corrupts what another run will restore.
+- **The server decides who publishes**, so `auto` is safe: with a `read` token the
+  publish is refused with a 403, which setup-soldr reports as a warning.
 - **`fleet-cache-family` is the only thing a human names**, because only a human
   knows that a job is "app" and not "tier2" — and getting it wrong only splits
   keys, it does not break correctness.

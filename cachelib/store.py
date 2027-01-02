@@ -23,6 +23,7 @@ import shutil
 import tempfile
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -149,6 +150,16 @@ class FileStore:
             destination.unlink(missing_ok=True)
             raise ManifestError(f"blob {manifest.digest} arrived corrupt")
         return destination
+
+    def keys_matching(self, pattern: str) -> Iterator[Key]:
+        """Keys whose `<owner>/<name>/<family>/<platform>` directory matches a glob.
+
+        Unlike `keys` this does not walk the whole tree, blobs included.
+        """
+        for directory in self.root.glob(pattern):
+            owner, name, family, platform = directory.relative_to(self.root).parts
+            if directory.is_dir():
+                yield Key(f"{owner}/{name}", family, platform)
 
     def keys(self) -> list[Key]:
         """Every key with at least one entry.

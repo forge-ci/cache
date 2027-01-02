@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 import cache_server
+from cachelib.access import AccessPolicy, single_token_policy
 from cachelib.manifest import Key
 from cachelib.sessions import SessionLog, SessionOp, SessionStatus
 
@@ -26,11 +27,11 @@ PAYLOAD = b"layer-bytes" * 100
 class ServerTest(unittest.TestCase):
     """One fresh store, database and server per test: sequence numbers are state."""
 
-    def start_server(self) -> None:
+    def start_server(self, policy: AccessPolicy | None = None) -> None:
         """One fresh store, database and server — without opening a session."""
         self._tmp = tempfile.TemporaryDirectory()
         root = Path(self._tmp.name)
-        self.state = cache_server.State(root / "store", root / "sqlite.db")
+        self.state = cache_server.State(root / "store", root / "sqlite.db", policy=policy)
         self.server = cache_server.make_server(self.state)
         self.base = "http://127.0.0.1:%d" % self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -233,13 +234,7 @@ class AuthTest(ServerTest):
 
     def setUp(self):
         # No session here: with a token set, opening one would itself be a 401.
-        self._saved = cache_server.AUTH_TOKEN
-        cache_server.AUTH_TOKEN = self.TOKEN
-        self.start_server()
-
-    def tearDown(self):
-        super().tearDown()
-        cache_server.AUTH_TOKEN = self._saved
+        self.start_server(single_token_policy(self.TOKEN))
 
     def call_with_token(self, path: str, token: str | None):
         request = urllib.request.Request(self.base + path, method="GET")
