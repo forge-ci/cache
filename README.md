@@ -80,9 +80,8 @@ per-step whether the recorded decision still holds.
 ```python
 with CacheClient("http://127.0.0.1:8787") as cache:
     session = cache.open("obs-rust/obs-studio", "app", "linux-x64", identity)
-    decision = cache.restore(session)          # hit False is a result, not a raise
-    for layer in decision.to_download:
-        cache.download(layer.digest, workdir / f"layer-{layer.seq}")
+    # Every layer verified, or a miss. hit False is a result, not a raise.
+    decision = cache.fetch(session, workdir / "layers")
     cache.publish(session, layer_bytes)
     cache.close(session)
 ```
@@ -142,8 +141,8 @@ A store that only appends grows forever, so the sweep is a first-class operation
 of both front doors — and it is **dry by default**, because deletion is an
 administrative decision, never something a publish waits on.
 
-    cachectl.py prune --all --keep 1 --dry-run      # the map of the store
-    cachectl.py prune --all --keep 1                # delete what the plan names
+    cachectl.py prune --all --keep 1                # the map of the store
+    cachectl.py prune --all --keep 1 --apply        # delete; refused while a server runs
     curl -s -XPOST localhost:8787/sweep -d '{"keep":1,"dry_run":false}'
 
     # or let the server do it on a timer, next to the store it is bounding

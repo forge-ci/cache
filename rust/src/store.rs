@@ -15,8 +15,8 @@
 //!   retries at the next number. No lock file, no coordinator, no torn document.
 
 use crate::{
-    for_identity, is_sha256_digest, newest, next_seq, order, parse_seq, plan_push, plan_restore,
-    Key, Kind, Manifest, ManifestError, PushPlan, RestorePlan, MAX_DELTA_CHAIN,
+    for_identity, is_sha256_digest, newest, next_seq, order, parse_seq, plan_push, plan_push_layer,
+    plan_restore, Key, Kind, Manifest, ManifestError, PushPlan, RestorePlan, MAX_DELTA_CHAIN,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -324,14 +324,15 @@ impl FileStore {
         stream: &Path,
     ) -> Result<Manifest, ManifestError> {
         let entries = self.entries(key)?;
-        let plan = plan_push(&entries, key, identity, MAX_DELTA_CHAIN)?;
+        let digest = digest_of(stream)?;
+        let plan = plan_push_layer(&entries, key, identity, MAX_DELTA_CHAIN, Some(&digest))?;
         let manifest = Manifest {
             key: key.clone(),
             seq: plan.seq,
             identity: identity.to_string(),
             kind: plan.kind,
             parent: plan.parent,
-            digest: digest_of(stream)?,
+            digest,
             bytes: fs::metadata(stream)
                 .map_err(|error| ManifestError(format!("{}: {error}", stream.display())))?
                 .len(),

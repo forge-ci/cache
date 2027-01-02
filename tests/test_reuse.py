@@ -212,7 +212,7 @@ class RunningRestoreTest(ReuseServerTest):
         self.sweep(keep=1, max_bytes=1)
         self.clock.advance(2 * HOUR)
         self.sweep(keep=1, max_idle_s=HOUR)
-        self.reader.download(layers[0].digest, self.root / "layer")
+        self.reader.download(layers[0], self.root / "layer")
         self.assertEqual((self.root / "layer").read_bytes(), b"old" * 30)
         self.reader.close(running)
         self.sweep(keep=1, max_idle_s=HOUR)
@@ -245,6 +245,7 @@ class RunningRestoreTest(ReuseServerTest):
         entry = layer(Key(*KEY), 1, FULL, blob=source)
         store.put_blob(entry, source)
         store.put_manifest(entry)
+        store.track_use(0)
         store.mark_used(entry, 0)
         with store.staged_blob(io.BytesIO(PAYLOAD), len(PAYLOAD)) as staged:
             sweep_all(store, dry_run=False, clock=self.clock)

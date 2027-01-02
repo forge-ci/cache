@@ -39,6 +39,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -54,9 +55,9 @@ from cachelib.access import (
     load_policy,
     single_token_policy,
 )
-from cachelib.chain import RestorePlan, plan_push, plan_restore
+from cachelib.chain import PushPlan, RestorePlan, plan_push, plan_restore
 from cachelib.fingerprint import Fingerprint
-from cachelib.manifest import Key, LayerKind, Manifest, ManifestError
+from cachelib.manifest import FULL, Key, LayerKind, Manifest, ManifestError
 from cachelib.retention import (
     DEFAULT_MAX_IDLE_S,
     SweepGuard,
@@ -82,6 +83,8 @@ from cachelib.sessions import (
     restore_signature,
 )
 from cachelib.store import FileStore
+from cachelib.store_lock import StoreInUse, hold_store
+from cachelib.verified import VerifiedBlobs
 
 QueryParams = dict[str, list[str]]
 
@@ -539,6 +542,7 @@ class State:
         )
         self.store_root = store_root
         self.db_path = db_path
+        self.blobs = VerifiedBlobs(FileStore(store_root))
         self.mirror = mirror
         # Held while entries are added, chosen for a restore, or swept, so a sweep
         # sees each of them either not yet or completely.
@@ -548,6 +552,18 @@ class State:
 
     def log(self) -> SessionLog:
         return SessionLog(self.db_path, self.clock)
+
+    def sweep(self, request: SweepRequest) -> list[SweepReport]:
+        return sweep_all(
+            self.store(),
+            keep=request.keep,
+            max_bytes=request.max_bytes,
+            protect=set(request.protect),
+            dry_run=request.dry_run,
+            max_idle=request.max_idle_s,
+            clock=self.clock,
+            guard=self.sweep_guard(),
+        )
 
     def sweep_guard(self) -> SweepGuard:
         return SweepGuard(lock=self.index_lock, in_use=self._restoring)
@@ -748,7 +764,7 @@ class Handler(BaseHTTPRequestHandler):
             with self.state.index_lock:
                 plan = plan_restore(store.entries(session.key), session.identity)
                 record_restore(log, session_id, plan)
-                if plan.tip is not None and store.has_layers(plan.layers):
+                if plan.tip is not None and not self.state.blobs.any_damaged(plan.layers):
                     self.state.mark_used(plan.tip)
             layers = tuple(
                 RestoreLayerResponse(
@@ -780,6 +796,12 @@ class Handler(BaseHTTPRequestHandler):
             store = self.state.store()
             with self.state.index_lock:
                 plan = plan_restore(store.entries(session.key), session.identity)
+                claimed = self._claims(log, session, plan, fingerprint)
+            if claimed:
+                # Outside the lock: the first time this hashes every layer.
+                self.state.blobs.verify(plan.layers)
+            with self.state.index_lock:
+                plan = plan_restore(store.entries(session.key), session.identity)
                 present = self._holds(log, session, plan, fingerprint)
                 if present and plan.tip is not None:
                     # The caller now skips its upload, so this stands for one.
@@ -792,16 +814,20 @@ class Handler(BaseHTTPRequestHandler):
             )
         self._send(200, PresentResponse(present))
 
+    def _claims(
+        self, log: SessionLog, session: Session, plan: RestorePlan, fingerprint: Fingerprint
+    ) -> bool:
+        """Whether the chain a restore would pick was published for FINGERPRINT."""
+        return plan.hit and log.has_fingerprint(
+            session.key, session.identity, restore_signature(plan), fingerprint
+        )
+
     def _holds(
         self, log: SessionLog, session: Session, plan: RestorePlan, fingerprint: Fingerprint
     ) -> bool:
-        """Only the chain a restore would pick counts, and only with all its bytes."""
-        return (
-            plan.hit
-            and log.has_fingerprint(
-                session.key, session.identity, restore_signature(plan), fingerprint
-            )
-            and self.state.store().has_layers(plan.layers)
+        """The same, with every byte of it known to be intact."""
+        return self._claims(log, session, plan, fingerprint) and self.state.blobs.all_intact(
+            plan.layers
         )
 
     def post_publish(self, match: re.Match[str], _query: QueryParams) -> None:
@@ -823,10 +849,16 @@ class Handler(BaseHTTPRequestHandler):
                 entries = store.entries(session.key)
                 current = plan_restore(entries, session.identity)
                 tip = current.tip
-                stored = tip is not None and (
-                    (tip.digest == staged.digest and store.has_layers(current.layers))
-                    or (fingerprint is not None and self._holds(log, session, current, fingerprint))
-                )
+                blobs = self.state.blobs
+                if tip is not None and tip.digest == staged.digest:
+                    # The same bytes again also repair a blob that was damaged.
+                    store.commit_blob(staged)
+                    blobs.trust(staged.digest)
+                    stored = not blobs.any_damaged(current.layers)
+                else:
+                    stored = fingerprint is not None and self._holds(
+                        log, session, current, fingerprint
+                    )
                 if tip is not None and stored:
                     manifest = tip
                     signature = restore_signature(current)
@@ -839,6 +871,10 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 else:
                     plan = plan_push(entries, session.key, session.identity, digest=staged.digest)
+                    if not plan.is_full and blobs.any_damaged(current.layers):
+                        # A delta would make this layer as unusable as its base.
+                        reason = "a layer of the chain is damaged: start a new base"
+                        plan = PushPlan(FULL, None, plan.seq, reason)
                     manifest = Manifest(
                         key=session.key,
                         seq=plan.seq,
@@ -852,7 +888,9 @@ class Handler(BaseHTTPRequestHandler):
                         source_sha=session.sha,
                         run_id=session.run_id,
                     )
-                    store.commit_blob(staged)
+                    if tip is None or tip.digest != staged.digest:
+                        store.commit_blob(staged)
+                        blobs.trust(staged.digest)
                     store.put_manifest(manifest)
                     record_publish(log, session_id, plan, manifest)
                     signature = publish_signature(plan)
@@ -888,16 +926,7 @@ class Handler(BaseHTTPRequestHandler):
         while one key is swept, never for the whole store.
         """
         req = SweepRequest.from_mapping(self._json_body())
-        reports = sweep_all(
-            self.state.store(),
-            keep=req.keep,
-            max_bytes=req.max_bytes,
-            protect=set(req.protect),
-            dry_run=req.dry_run,
-            max_idle=req.max_idle_s,
-            clock=self.state.clock,
-            guard=self.state.sweep_guard(),
-        )
+        reports = self.state.sweep(req)
         self._send(
             200,
             SweepResponse(
@@ -1127,10 +1156,31 @@ ROUTES: tuple[Route, ...] = (
 )
 
 
+class CacheServer(ThreadingHTTPServer):
+    """Holds the store and the session log for as long as it exists."""
+
+    def __init__(self, host: str, port: int, handler: type[Handler], state: State) -> None:
+        super().__init__((host, port), handler, bind_and_activate=False)
+        self._held = ExitStack()
+        try:
+            self._held.enter_context(hold_store(state.store_root, exclusive=False))
+            state.store().track_use(state.clock())
+            # While this connection is open, no request is the last one to close
+            # the log. The last one writes the whole journal back to disk.
+            self._held.enter_context(state.log())
+        except BaseException:
+            self.server_close()
+            raise
+
+    def server_close(self) -> None:
+        super().server_close()
+        self._held.close()
+
+
 def make_server(state: State, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
     """Bind and listen. Without authentication only a loopback address is served."""
     handler = type("BoundHandler", (Handler,), {"state": state})
-    server = ThreadingHTTPServer((host, port), handler, bind_and_activate=False)
+    server = CacheServer(host, port, handler, state)
     try:
         server.server_bind()
         # The bound address, not the requested name: a name can resolve to anything.
@@ -1216,7 +1266,7 @@ def main() -> int:
     state = State(Path(args.store), Path(args.db), mirror, policy)
     try:
         server = make_server(state, args.host, args.port)
-    except PolicyError as error:
+    except (PolicyError, StoreInUse) as error:
         parser.error(str(error))
     scheduler = None
     if args.sweep_interval > 0:

@@ -138,7 +138,12 @@ class PolicyServerTest(ServerTest):
 
     def snapshot(self) -> dict[str, bytes]:
         root = self.state.store_root
-        return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        # The store's own dot files at the top are there from the start.
+        return {
+            str(path.relative_to(root)): path.read_bytes()
+            for path in root.rglob("*")
+            if path.is_file() and path.parent != root
+        }
 
 
 class AuthenticationTest(PolicyServerTest):

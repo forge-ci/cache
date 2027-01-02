@@ -306,6 +306,157 @@
           ]
         }
       }
+    },
+    {
+      "name": "the bytes of the newest layer again",
+      "why": "A delta on itself is a cycle, and every later restore would miss.",
+      "manifests": [
+        {
+          "seq": 1,
+          "identity": "id-a",
+          "kind": "full",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 100,
+          "created_at": "2026-11-24T00:00:00Z",
+          "parent": null
+        },
+        {
+          "seq": 2,
+          "identity": "id-a",
+          "kind": "delta",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 200,
+          "created_at": "2026-11-24T00:00:00Z",
+          "parent": "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+        }
+      ],
+      "push": {
+        "identity": "id-a",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+        "expect": {
+          "kind": "full",
+          "seq": 3,
+          "parent": null
+        }
+      }
+    },
+    {
+      "name": "the bytes of an older layer again",
+      "why": "The same digest twice in one chain is a cycle too.",
+      "manifests": [
+        {
+          "seq": 1,
+          "identity": "id-a",
+          "kind": "full",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 100,
+          "created_at": "2026-11-24T00:00:00Z",
+          "parent": null
+        },
+        {
+          "seq": 2,
+          "identity": "id-a",
+          "kind": "delta",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 200,
+          "created_at": "2026-11-24T00:00:00Z",
+          "parent": "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+        }
+      ],
+      "push": {
+        "identity": "id-a",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+        "expect": {
+          "kind": "full",
+          "seq": 3,
+          "parent": null
+        }
+      }
+    },
+    {
+      "name": "new bytes still make a delta",
+      "why": "Naming the digest changes nothing else.",
+      "manifests": [
+        {
+          "seq": 1,
+          "identity": "id-a",
+          "kind": "full",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 100,
+          "created_at": "2026-11-24T00:00:00Z",
+          "parent": null
+        },
+        {
+          "seq": 2,
+          "identity": "id-a",
+          "kind": "delta",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 200,
+          "created_at": "2026-11-24T00:00:00Z",
+          "parent": "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+        }
+      ],
+      "push": {
+        "identity": "id-a",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+        "expect": {
+          "kind": "delta",
+          "seq": 3,
+          "parent": 2
+        }
+      }
+    },
+    {
+      "name": "a repeated digest means its newest entry",
+      "why": "Bytes republished as a base: the delta after it belongs to that base, and the older chain may be swept.",
+      "manifests": [
+        {
+          "seq": 1,
+          "identity": "id-a",
+          "kind": "full",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 100,
+          "created_at": "2026-11-24T00:00:00Z",
+          "parent": null
+        },
+        {
+          "seq": 2,
+          "identity": "id-a",
+          "kind": "delta",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 200,
+          "created_at": "2026-11-24T00:00:00Z",
+          "parent": "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+        },
+        {
+          "seq": 3,
+          "identity": "id-a",
+          "kind": "full",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 200,
+          "created_at": "2026-11-24T00:00:00Z",
+          "parent": null
+        },
+        {
+          "seq": 4,
+          "identity": "id-a",
+          "kind": "delta",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000004",
+          "bytes": 400,
+          "created_at": "2026-11-24T00:00:00Z",
+          "parent": "sha256:0000000000000000000000000000000000000000000000000000000000000002"
+        }
+      ],
+      "restore": {
+        "identity": "id-a",
+        "expect": {
+          "hit": true,
+          "layers": [
+            3,
+            4
+          ]
+        }
+      }
     }
   ]
 }

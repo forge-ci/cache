@@ -335,7 +335,12 @@ def idle_limit(
 ) -> IdleLimit | None:
     if max_idle is None:
         return None
-    return IdleLimit(now, max_idle, {entry.seq: store.last_used(entry) for entry in entries})
+    last_used: dict[int, float] = {}
+    for entry in entries:
+        seconds = store.last_used(entry)
+        if seconds is not None:
+            last_used[entry.seq] = seconds
+    return IdleLimit(now, max_idle, last_used)
 
 
 class SweepScheduler:

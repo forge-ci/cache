@@ -7,8 +7,8 @@
 //! forge-ci/cache#6.
 
 use cachelib::{
-    chain_of, for_identity, newest, next_seq, parse_seq, plan_push, plan_restore, seq_name, Key,
-    Kind, Manifest, MAX_DELTA_CHAIN,
+    chain_of, for_identity, newest, next_seq, parse_seq, plan_push_layer, plan_restore, seq_name,
+    Key, Kind, Manifest, MAX_DELTA_CHAIN,
 };
 use serde_json::Value;
 
@@ -70,8 +70,14 @@ fn every_conformance_case_matches() {
         if let Some(push) = case.get("push").filter(|value| !value.is_null()) {
             let identity = push["identity"].as_str().unwrap();
             let expect = &push["expect"];
-            let plan = plan_push(&manifests, &key, identity, MAX_DELTA_CHAIN)
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let plan = plan_push_layer(
+                &manifests,
+                &key,
+                identity,
+                MAX_DELTA_CHAIN,
+                push["digest"].as_str(),
+            )
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(
                 plan.kind.as_str(),
                 expect["kind"].as_str().unwrap(),

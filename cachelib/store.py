@@ -46,6 +46,10 @@ class BlobReader(Protocol):
     def read(self, size: int, /) -> bytes: ...
 
 
+# When this store began to record uses, in seconds.
+TRACKING_NAME = ".uses-recorded-since"
+
+
 @dataclass(frozen=True)
 class StagedBlob:
     """A complete, hashed upload that is not in the store yet."""
@@ -112,13 +116,6 @@ class FileStore:
 
     _blob = blob_path
 
-    def has_layers(self, manifests: list[Manifest]) -> bool:
-        """Whether every layer is here with its full size. Does not hash them."""
-        try:
-            return all(self.blob_path(m.digest).stat().st_size == m.bytes for m in manifests)
-        except FileNotFoundError:
-            return False
-
     # -- last use ----------------------------------------------------------
     # The manifest's file time. Publishing sets it, mark_used moves it, and it
     # survives the loss of the session log. The manifest's content never changes.
@@ -128,8 +125,33 @@ class FileStore:
     def mark_used(self, manifest: Manifest, seconds: float) -> None:
         os.utime(self._manifest_path(manifest), (seconds, seconds))
 
-    def last_used(self, manifest: Manifest) -> float:
-        return self._manifest_path(manifest).stat().st_mtime
+    def last_used(self, manifest: Manifest) -> float | None:
+        """None when it is not known, because nobody has recorded uses here."""
+        since = self._tracking_since()
+        if since is None:
+            return None
+        return max(since, self._manifest_path(manifest).stat().st_mtime)
+
+    def track_use(self, now: float) -> None:
+        """From NOW on uses are recorded; a later call changes nothing.
+
+        The file time of an older entry only says when it was published. Such an
+        entry counts from NOW, or the first sweep after an upgrade would delete
+        entries that are restored every day.
+        """
+        if self._tracking_since() is not None:
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            staging = Path(tmp) / "since"
+            staging.write_text(f"{now}\n")
+            staging.replace(self.root / TRACKING_NAME)
+
+    def _tracking_since(self) -> float | None:
+        try:
+            return float((self.root / TRACKING_NAME).read_text())
+        except (FileNotFoundError, ValueError):
+            return None
 
     def receive_blob(self, source: BlobReader, length: int, expected: str | None = None) -> str:
         with self.staged_blob(source, length, expected) as staged:
@@ -137,10 +159,9 @@ class FileStore:
             return staged.digest
 
     def commit_blob(self, staged: StagedBlob) -> None:
-        try:
-            os.link(staged.path, self.blob_path(staged.digest))
-        except FileExistsError:
-            pass  # Same digest, already committed by another writer.
+        # Replaces a blob that is already there: these bytes were just hashed,
+        # and the old ones may have been damaged since.
+        os.replace(staged.path, self.blob_path(staged.digest))
 
     @contextmanager
     def staged_blob(
@@ -170,10 +191,6 @@ class FileStore:
 
     def put_blob(self, manifest: Manifest, source: str | Path) -> None:
         source = Path(source)
-        if self.blob_path(manifest.digest).exists():
-            if digest_of(source) != manifest.digest:
-                raise ManifestError(f"{source} does not match {manifest.digest}")
-            return
         with source.open("rb") as stream:
             self.receive_blob(stream, os.fstat(stream.fileno()).st_size, manifest.digest)
 

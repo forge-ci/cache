@@ -120,7 +120,7 @@ operations of the same store.
    reason the integration surface is setup-soldr and not this CLI: see below.
 4. **Retention.** Implemented (`cachelib/retention.py`, `rust/src/retention.rs`)
    and reachable from both front doors — `cachectl.py prune [--all]` and
-   `POST /sweep` — the latter dry by default. Eviction is chain-granular: a chain
+   `POST /sweep` — dry by default. Eviction is chain-granular: a chain
    unused for 7 days goes, then the newest N chains
    survive per identity, a protected digest keeps its whole chain, and the size cap
    drops whole chains oldest-first. The timer lives with the store
@@ -262,6 +262,24 @@ token_sha256 = "<64 hex digits>"
   which repository a Rust `LayerStore` blob belongs to. So it needs `admin`.
 - `GET /health` shows any reader the store path and the number of keys.
 
+### What the checks do not cover
+
+`CacheClient.fetch` checks the size and SHA-256 of every layer against the
+server's answer before the files appear. One bad layer makes the whole restore a
+miss. The answer itself is not signed: a digest proves that the bytes are the
+ones the manifest names, not that an honest build made them.
+
+| Who | Can | Cannot |
+|---|---|---|
+| holds a `read` token | read its scope, keep entries there alive by restoring them (24 hours in an open session, 7 days by age), fill the session log | change, replace or delete anything |
+| can change only `blobs/` | make restores miss until the next upload | make a verifying client use other bytes |
+| can change the manifests, or is the server's user | name any bytes as the newest entry, so choose what later builds unpack | |
+| sits on the network path without TLS | the same, by changing the answers, and read the token | |
+
+So keep the store directory writable by the server's user only, and use TLS
+outside of loopback. A client that does not verify, such as setup-soldr today, is
+open to the second row too.
+
 ### Without a policy file
 
 `CACHECTL_TOKEN` alone works as before: one token that can do everything,
@@ -278,12 +296,19 @@ requests are not checked, and the server listens on a loopback address only.
   restore whose layers have to be fetched from it first.
 - The server's clock decides. The last use is the file time of the manifest, so it
   survives the loss of `sqlite.db`, and `cachectl.py prune` sees it too.
+- Entries from before the server recorded uses count from its first start, which
+  it writes to `.uses-recorded-since` in the store. In a store without that file
+  nothing is too old.
+- Restores through the Rust library do not count as a use yet. Do not sweep by
+  age a store that is only read that way, or pass `max_idle_s: null`.
 - The limit applies before the keep count and the size cap. Set it with
   `--sweep-max-idle-days` (timer), `max_idle_s` (`POST /sweep`, `null` = off) or
   `--max-idle-days` (`cachectl.py prune`).
 - The server never sweeps a chain that an open session restored in the last 24
   hours, whatever the keep count or the size cap says. `cachectl.py prune` does
-  not know the sessions. Use `POST /sweep` on a store that is being served.
+  not know the sessions, so with `--apply` it refuses while a server runs on the
+  store. That is a file lock: it works on one host, and servers from before this
+  version do not take it. Use `POST /sweep` there.
 
 **An upload is skipped when the dependencies did not change.** The publisher
 computes a `Fingerprint` from the lockfile, the toolchain, the target and the
@@ -296,9 +321,11 @@ cache.publish_if_needed(session, Fingerprint.of(inputs), pack)
 
 - The answer is yes only if a restore in this session would give exactly that
   content now: same key, same identity, the newest chain, all layers there with
-  their full size. Anything else, and every error, is a no.
-- Sizes are checked, hashes are not, because hashing gigabytes would outlast the
-  client's timeout.
+  the right bytes. Anything else, and every error, is a no.
+- The server remembers a hash until the file's size, times or inode change. After
+  a restart the first question hashes the whole chain, which can outlast the
+  client's timeout. That too is a no.
+- An upload after such a no repairs the damaged layer or starts a new base.
 - A fingerprint is a claim by whoever published. It is as trustworthy as the
   publish tokens of that key.
 - Uploads with the same fingerprint at the same time give one entry. The later

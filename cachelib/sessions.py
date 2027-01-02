@@ -110,6 +110,8 @@ class ReplayStepWire(TypedDict):
     note: str
 
 
+# In `PRAGMA user_version`. Raise it with every new table.
+SCHEMA_VERSION = 1
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS session (
     id          TEXT PRIMARY KEY,
@@ -220,13 +222,28 @@ class SessionLog:
         self._clock = clock
         if self.path.parent and str(self.path.parent) not in ("", "."):
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(self.path, isolation_level=None)
+        self._db = sqlite3.connect(
+            self.path, timeout=5, isolation_level=None, check_same_thread=False
+        )
         self._db.row_factory = sqlite3.Row
-        self._db.executescript(SCHEMA)
         self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA busy_timeout=5000")
+        # No disk sync per commit: on a busy disk one can take a second, and a
+        # request makes several. A power loss can cost the last events, which a
+        # history can bear. It cannot damage the file.
+        self._db.execute("PRAGMA synchronous=NORMAL")
+        if self._pragma("user_version") < SCHEMA_VERSION:
+            self._db.executescript(
+                f"BEGIN IMMEDIATE; {SCHEMA}; PRAGMA user_version={SCHEMA_VERSION}; COMMIT;"
+            )
+
+    def _pragma(self, name: str) -> int:
+        row = self._db.execute(f"PRAGMA {name}").fetchone()
+        return int(row[0])
 
     # -- lifecycle ---------------------------------------------------------
+    def sync_level(self) -> int:
+        return self._pragma("synchronous")
+
     def close_connection(self) -> None:
         self._db.close()
 
@@ -249,6 +266,7 @@ class SessionLog:
     ) -> Session:
         session_id = uuid.uuid4().hex
         started = timestamp(self._clock())
+        self._db.execute("BEGIN IMMEDIATE")
         self._db.execute(
             "INSERT INTO session (id, repo, family, platform, identity, ref, sha, "
             "run_id, job, started_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -269,6 +287,7 @@ class SessionLog:
             "INSERT INTO session_access (session_id, access) VALUES (?,?)",
             (session_id, access.to_wire()),
         )
+        self._db.execute("COMMIT")
         return Session(session_id, key, identity, ref, sha, run_id, job, started, OPEN, access)
 
     def append(
