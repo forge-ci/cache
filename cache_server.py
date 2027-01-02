@@ -10,6 +10,7 @@ Deployment 2 of `docs/design.md`. The server decides; the client transfers.
     GET  /sessions/{id}                 session + events
     GET  /sessions?repo=&limit=         recent sessions
     POST /sessions/{id}/restore         plan a restore    -> {hit, layers[], signature}
+    POST /sessions/{id}/present         is this fingerprint stored already -> {present}
     POST /sessions/{id}/publish         upload layer bytes -> {kind, seq, digest}
     GET  /blobs/{digest}                the bytes a restore named, digest-checked
     POST /sessions/{id}/close           seal it           -> {status}
@@ -21,20 +22,24 @@ Every session operation appends to `sqlite.db`; nothing is updated in place.
 /blobs/...` is what moves bytes, so a client can decide not to download.
 
 Errors are HTTP codes with a JSON body: 400 malformed input or an unusable
-digest, 404 unknown session/blob, 409 an operation on a sealed session, 500 an
-unexpected failure. A cache server that returns 500 for "no cache" would be a
+digest, 401 no valid token, 403 a token without the access or the scope, 404
+unknown session/blob, 409 an operation on a sealed session, 500 an unexpected
+failure. A cache server that returns 500 for "no cache" would be a
 worse cache than no cache at all, so a miss is a 200 with `"hit": false`.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 import sys
 import threading
+import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,16 +47,34 @@ from pathlib import Path
 from typing import Protocol, TypedDict
 
 from cachelib._env import EnvKey, get_env, get_env_flag, get_env_int
-from cachelib.chain import plan_push, plan_restore
-from cachelib.manifest import Key, LayerKind, Manifest, ManifestError
-from cachelib.retention import SweepReport, SweepReportWire, SweepScheduler, sweep_all
+from cachelib.access import (
+    Access,
+    AccessPolicy,
+    Grant,
+    PolicyError,
+    load_policy,
+    single_token_policy,
+)
+from cachelib.chain import PushPlan, RestorePlan, plan_push, plan_restore
+from cachelib.fingerprint import Fingerprint
+from cachelib.manifest import FULL, Key, LayerKind, Manifest, ManifestError
+from cachelib.retention import (
+    DEFAULT_MAX_IDLE_S,
+    SweepGuard,
+    SweepReport,
+    SweepReportWire,
+    SweepScheduler,
+    sweep_all,
+)
 from cachelib.sessions import (
+    EventOutcome,
     ReplayStep,
     ReplayStepWire,
     Session,
     SessionEvent,
     SessionEventWire,
     SessionLog,
+    SessionOp,
     SessionStatus,
     publish_signature,
     record_publish,
@@ -60,6 +83,8 @@ from cachelib.sessions import (
     restore_signature,
 )
 from cachelib.store import FileStore
+from cachelib.store_lock import StoreInUse, hold_store
+from cachelib.verified import VerifiedBlobs
 
 QueryParams = dict[str, list[str]]
 
@@ -74,6 +99,7 @@ class RouteName(Enum):
     SESSION = "session"
     RESTORE = "restore"
     PUBLISH = "publish"
+    PRESENT = "present"
     CLOSE = "close"
     REPLAY = "replay"
     BLOB = "blob"
@@ -82,24 +108,13 @@ class RouteName(Enum):
     HEALTH = "health"
 
 
-ROUTES: dict[RouteName, re.Pattern[str]] = {
-    RouteName.SESSIONS: re.compile(r"^/sessions$"),
-    RouteName.SESSION: re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})$"),
-    RouteName.RESTORE: re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/restore$"),
-    RouteName.PUBLISH: re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/publish$"),
-    RouteName.CLOSE: re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/close$"),
-    RouteName.REPLAY: re.compile(r"^/sessions/(?P<id>[0-9a-f]{32})/replay$"),
-    RouteName.BLOB: re.compile(r"^/blobs/(?P<digest>sha256:[0-9a-f]{64})$"),
-    RouteName.LAYER_BLOB: re.compile(r"^/layer-blobs/(?P<digest>sha256:[0-9a-f]{64})$"),
-    RouteName.SWEEP: re.compile(r"^/sweep$"),
-    RouteName.HEALTH: re.compile(r"^/health$"),
-}
-
 MAX_PUBLISH_BYTES = get_env_int(EnvKey.CACHECTL_MAX_PUBLISH_BYTES, 8 << 30)
-# A cache that anyone can write to is a cache anyone can poison. When the service
-# is reachable beyond localhost, set CACHECTL_TOKEN and the client's
-# FLEET_CACHE_TOKEN, and every request must carry it.
-AUTH_TOKEN = get_env(EnvKey.CACHECTL_TOKEN).strip()
+# A refused body up to this size is read and dropped, so that the client gets the
+# answer. For a larger one the connection is closed.
+MAX_DRAIN_BYTES = 1 << 20
+# A session that restored and was never closed is taken for dead after this long.
+# Until then a sweep leaves its chain alone.
+RUNNING_RESTORE_S = 24 * 3600
 
 
 class WireSerializable(Protocol):
@@ -158,6 +173,10 @@ class PublishWire(TypedDict):
     digest: str
     bytes: int
     signature: str
+
+
+class PresentWire(TypedDict):
+    present: bool
 
 
 class SweepWire(TypedDict):
@@ -321,6 +340,14 @@ class PublishResponse:
 
 
 @dataclass(frozen=True)
+class PresentResponse:
+    present: bool
+
+    def to_wire(self) -> PresentWire:
+        return {"present": self.present}
+
+
+@dataclass(frozen=True)
 class SweepResponse:
     dry_run: bool
     keys: int
@@ -401,6 +428,7 @@ class SweepRequest:
     max_bytes: int | None
     protect: frozenset[str]
     dry_run: bool
+    max_idle_s: int | None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, object]) -> SweepRequest:
@@ -431,6 +459,7 @@ class SweepRequest:
             max_bytes=max_bytes,
             protect=protect,
             dry_run=bool(raw.get("dry_run", True)),
+            max_idle_s=_positive_or_null(raw, "max_idle_s", DEFAULT_MAX_IDLE_S),
         )
 
 
@@ -459,6 +488,17 @@ class ReplayRequest:
         return cls(dry_run=bool(raw.get("dry_run", True)))
 
 
+def _positive_or_null(  # pyrighter: edge
+    raw: Mapping[str, object], field_name: str, default: int
+) -> int | None:
+    value = raw.get(field_name, default)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{field_name} must be a positive integer or null")
+    return value
+
+
 def _optional_str(raw: Mapping[str, object], field_name: str) -> str:
     value = raw.get(field_name, "")
     if value is None:
@@ -472,6 +512,10 @@ class Conflict(ValueError):
     """Well-formed request, forbidden by the session's state (409, not 400)."""
 
 
+class Forbidden(Exception):
+    """A valid token without the access or the scope for this (403)."""
+
+
 class ChunkMirror(Protocol):
     """The mirror verifies bytes and atomically installs a restored destination."""
 
@@ -482,16 +526,59 @@ class ChunkMirror(Protocol):
 class State:
     """Everything a request needs, injected rather than imported as globals."""
 
-    def __init__(self, store_root: Path, db_path: Path, mirror: ChunkMirror | None = None) -> None:
+    def __init__(
+        self,
+        store_root: Path,
+        db_path: Path,
+        mirror: ChunkMirror | None = None,
+        policy: AccessPolicy | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.clock = clock
+        # No explicit policy means CACHECTL_TOKEN decides, so that an embedder
+        # that forgets the argument does not drop a configured token.
+        self.policy = (
+            policy if policy is not None else single_token_policy(get_env(EnvKey.CACHECTL_TOKEN))
+        )
         self.store_root = store_root
         self.db_path = db_path
+        self.blobs = VerifiedBlobs(FileStore(store_root))
         self.mirror = mirror
-        self.publish_lock = threading.Lock()
+        # Held while entries are added, chosen for a restore, or swept, so a sweep
+        # sees each of them either not yet or completely.
+        self.index_lock = threading.Lock()
         # Fixed stripes bound lock count, even for arbitrary unknown digests.
         self.restore_locks = [threading.Lock() for _ in range(64)]
 
     def log(self) -> SessionLog:
-        return SessionLog(self.db_path)
+        return SessionLog(self.db_path, self.clock)
+
+    def sweep(self, request: SweepRequest) -> list[SweepReport]:
+        return sweep_all(
+            self.store(),
+            keep=request.keep,
+            max_bytes=request.max_bytes,
+            protect=set(request.protect),
+            dry_run=request.dry_run,
+            max_idle=request.max_idle_s,
+            clock=self.clock,
+            guard=self.sweep_guard(),
+        )
+
+    def sweep_guard(self) -> SweepGuard:
+        return SweepGuard(lock=self.index_lock, in_use=self._restoring)
+
+    def _restoring(self) -> set[str]:
+        with self.log() as log:
+            return log.restoring(self.clock() - RUNNING_RESTORE_S)
+
+    def mark_used(self, manifest: Manifest) -> None:
+        try:
+            self.store().mark_used(manifest, self.clock())
+        except OSError as error:
+            # Another user's file, for example. The entry may expire early, but
+            # the request itself succeeded.
+            print(f"cache-server: cannot record a use: {error.strerror}", file=sys.stderr)
 
     def store(self) -> FileStore:
         return FileStore(self.store_root)
@@ -499,29 +586,48 @@ class State:
 
 class Handler(BaseHTTPRequestHandler):
     state: State  # set by the factory
+    grant: Grant  # set by _route for each request, before any handler runs
+    body_read: bool
     protocol_version = "HTTP/1.1"
 
     # -- plumbing ----------------------------------------------------------
-    def _authorised(self) -> bool:
-        if not AUTH_TOKEN:
-            return True
-        header = self.headers.get("Authorization", "")
-        return header == f"Bearer {AUTH_TOKEN}"
-
     def log_message(self, format: str, *args: object) -> None:  # noqa: A003
         if get_env_flag(EnvKey.CACHECTL_VERBOSE):
             sys.stderr.write(f"{self.address_string()} {format % args}\n")
 
-    def _send(self, code: int, payload: WireSerializable | None = None) -> None:
+    def _send(
+        self, code: int, payload: WireSerializable | None = None, close: bool = False
+    ) -> None:
         data = json.dumps(payload.to_wire() if payload is not None else {}).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        if close:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
     def _error(self, code: int, message: str) -> None:
-        self._send(code, ErrorResponse(message))
+        self._send(code, ErrorResponse(message), close=not self._drain())
+
+    def _drain(self) -> bool:
+        """Drop an unread request body. False when it is still on the connection.
+
+        A body left there would be parsed as the next request, so the caller has
+        to close the connection.
+        """
+        if self.body_read:
+            return True
+        if self.headers.get("Transfer-Encoding") is not None:
+            return False
+        try:
+            length = self._content_length()
+        except ValueError:
+            return False
+        if length > MAX_DRAIN_BYTES:
+            return False
+        self._body()
+        return True
 
     def _content_length(self) -> int:
         length = int(self.headers.get("Content-Length") or 0)
@@ -530,7 +636,9 @@ class Handler(BaseHTTPRequestHandler):
         return length
 
     def _body(self) -> bytes:
-        return self.rfile.read(self._content_length())
+        length = self._content_length()
+        self.body_read = True
+        return self.rfile.read(length)
 
     def _json_body(self) -> dict[str, object]:
         raw = self._body()
@@ -552,33 +660,49 @@ class Handler(BaseHTTPRequestHandler):
         self._route(HttpMethod.POST)
 
     def _route(self, method: HttpMethod) -> None:
-        if not self._authorised():
+        self.body_read = False
+        grant = self.state.policy.authenticate(self.headers.get("Authorization", ""))
+        if grant is None:
             self._error(401, "missing or wrong bearer token")
             return
+        self.grant = grant
         parsed = urllib.parse.urlsplit(self.path)
-        for route, pattern in ROUTES.items():
-            if (match := pattern.match(parsed.path)) is None:
-                continue
-            handler = getattr(self, f"{method.value.lower()}_{route.value}", None)
-            if handler is None:
-                self._error(405, f"{method.value} is not allowed on {parsed.path}")
-                return
-            try:
-                handler(match, urllib.parse.parse_qs(parsed.query))
-            except KeyError as error:
-                self._error(404, str(error).strip("'\""))
-            except ManifestError as error:
-                self._error(400, str(error))
-            except Conflict as error:
-                self._error(409, str(error))
-            except ValueError as error:
-                self._error(400, str(error))
-            except FileNotFoundError as error:
-                self._error(404, str(error))
-            except Exception as error:  # noqa: BLE001 - the last line of defence
-                self._error(500, f"{type(error).__name__}: {error}")
+        known = [
+            (route, match)
+            for route in ROUTES
+            if (match := route.pattern.match(parsed.path)) is not None
+        ]
+        served = [(route, match) for route, match in known if route.method is method]
+        # Whatever the table does not list needs the highest level.
+        needed = served[0][0].access if served else Access.ADMIN
+        if not grant.access.covers(needed):
+            self._error(
+                403, f"this needs {needed.to_wire()} access; the token has {grant.access.to_wire()}"
+            )
             return
-        self._error(404, f"no route for {parsed.path}")
+        if not served:
+            if known:
+                self._error(405, f"{method.value} is not allowed on {parsed.path}")
+            else:
+                self._error(404, f"no route for {parsed.path}")
+            return
+        route, match = served[0]
+        try:
+            route.handle(self, match, urllib.parse.parse_qs(parsed.query))
+        except Forbidden as error:
+            self._error(403, str(error))
+        except KeyError as error:
+            self._error(404, str(error).strip("'\""))
+        except ManifestError as error:
+            self._error(400, str(error))
+        except Conflict as error:
+            self._error(409, str(error))
+        except ValueError as error:
+            self._error(400, str(error))
+        except FileNotFoundError as error:
+            self._error(404, str(error))
+        except Exception as error:  # noqa: BLE001 - the last line of defence
+            self._error(500, f"{type(error).__name__}: {error}")
 
     # -- operations --------------------------------------------------------
     def get_health(self, _match: re.Match[str], _query: QueryParams) -> None:
@@ -599,6 +723,7 @@ class Handler(BaseHTTPRequestHandler):
     def post_sessions(self, _match: re.Match[str], _query: QueryParams) -> None:
         req = OpenSessionRequest.from_mapping(self._json_body())
         key = Key(req.repo, req.family, req.platform)
+        self._require_scope(key)
         with self.state.log() as log:
             session = log.open(
                 key,
@@ -607,6 +732,7 @@ class Handler(BaseHTTPRequestHandler):
                 sha=req.sha,
                 run_id=req.run_id,
                 job=req.job,
+                access=self.grant.access,
             )
             response = SessionResponse.from_session(session, events=())
         self._send(201, response)
@@ -615,7 +741,7 @@ class Handler(BaseHTTPRequestHandler):
         repo = (query.get("repo") or [None])[0]
         limit = int((query.get("limit") or ["50"])[0])
         with self.state.log() as log:
-            sessions = log.sessions(repo=repo, limit=limit)
+            sessions = log.sessions(repo=repo, limit=limit, visible=self.grant.permits)
         self._send(
             200,
             SessionsListResponse(
@@ -626,9 +752,7 @@ class Handler(BaseHTTPRequestHandler):
     def get_session(self, match: re.Match[str], _query: QueryParams) -> None:
         session_id = match["id"]
         with self.state.log() as log:
-            session = log.get(session_id)
-            if session is None:
-                raise KeyError(f"no session {session_id}")
+            session = self._session(log, session_id)
             response = SessionResponse.from_session(session, events=tuple(log.events(session_id)))
         self._send(200, response)
 
@@ -636,8 +760,12 @@ class Handler(BaseHTTPRequestHandler):
         session_id = match["id"]
         with self.state.log() as log:
             session = self._open_session(log, session_id)
-            plan = plan_restore(self.state.store().entries(session.key), session.identity)
-            record_restore(log, session_id, plan)
+            store = self.state.store()
+            with self.state.index_lock:
+                plan = plan_restore(store.entries(session.key), session.identity)
+                record_restore(log, session_id, plan)
+                if plan.tip is not None and not self.state.blobs.any_damaged(plan.layers):
+                    self.state.mark_used(plan.tip)
             layers = tuple(
                 RestoreLayerResponse(
                     seq=layer.seq,
@@ -659,47 +787,134 @@ class Handler(BaseHTTPRequestHandler):
             ),
         )
 
+    def post_present(self, match: re.Match[str], _query: QueryParams) -> None:
+        """Would a restore in this session already give these dependencies?"""
+        session_id = match["id"]
+        fingerprint = Fingerprint(_optional_str(self._json_body(), "fingerprint"))
+        with self.state.log() as log:
+            session = self._open_session(log, session_id)
+            store = self.state.store()
+            with self.state.index_lock:
+                plan = plan_restore(store.entries(session.key), session.identity)
+                claimed = self._claims(log, session, plan, fingerprint)
+            if claimed:
+                # Outside the lock: the first time this hashes every layer.
+                self.state.blobs.verify(plan.layers)
+            with self.state.index_lock:
+                plan = plan_restore(store.entries(session.key), session.identity)
+                present = self._holds(log, session, plan, fingerprint)
+                if present and plan.tip is not None:
+                    # The caller now skips its upload, so this stands for one.
+                    self.state.mark_used(plan.tip)
+            log.append(
+                session_id,
+                SessionOp.PRESENT,
+                outcome=EventOutcome.OK if present else EventOutcome.MISS,
+                detail=fingerprint.digest,
+            )
+        self._send(200, PresentResponse(present))
+
+    def _claims(
+        self, log: SessionLog, session: Session, plan: RestorePlan, fingerprint: Fingerprint
+    ) -> bool:
+        """Whether the chain a restore would pick was published for FINGERPRINT."""
+        return plan.hit and log.has_fingerprint(
+            session.key, session.identity, restore_signature(plan), fingerprint
+        )
+
+    def _holds(
+        self, log: SessionLog, session: Session, plan: RestorePlan, fingerprint: Fingerprint
+    ) -> bool:
+        """The same, with every byte of it known to be intact."""
+        return self._claims(log, session, plan, fingerprint) and self.state.blobs.all_intact(
+            plan.layers
+        )
+
     def post_publish(self, match: re.Match[str], _query: QueryParams) -> None:
         session_id = match["id"]
         with self.state.log() as log:
             session = self._open_session(log, session_id)
+            if not session.access.covers(Access.PUBLISH):
+                raise Forbidden("this session was opened for reading and cannot publish")
             length = self._content_length()
             if not length:
                 raise ValueError("publish needs the layer bytes as the request body")
+            header = self.headers.get("X-Cache-Fingerprint")
+            fingerprint = Fingerprint(header) if header is not None else None
             store = self.state.store()
-            digest = store.receive_blob(self.rfile, length)
-            # Only sequence assignment and local manifest publication are serialized.
-            with self.state.publish_lock:
-                plan = plan_push(store.entries(session.key), session.key, session.identity)
-                manifest = Manifest(
-                    key=session.key,
-                    seq=plan.seq,
-                    identity=session.identity,
-                    kind=plan.kind,
-                    parent=plan.parent.digest if plan.parent else None,
-                    digest=digest,
-                    bytes=length,
-                    created_at=session.started_at,
-                    ref=session.ref,
-                    source_sha=session.sha,
-                    run_id=session.run_id,
-                )
-                store.put_manifest(manifest)
-            record_publish(log, session_id, plan, manifest)
-        if self.state.mirror is not None:
+            self.body_read = True
+            with store.staged_blob(self.rfile, length) as staged, self.state.index_lock:
+                # The blob is committed under the lock, with its manifest. Before
+                # that a sweep could delete it again as unreferenced.
+                entries = store.entries(session.key)
+                current = plan_restore(entries, session.identity)
+                tip = current.tip
+                blobs = self.state.blobs
+                if tip is not None and tip.digest == staged.digest:
+                    # The same bytes again also repair a blob that was damaged.
+                    store.commit_blob(staged)
+                    blobs.trust(staged.digest)
+                    stored = not blobs.any_damaged(current.layers)
+                else:
+                    stored = fingerprint is not None and self._holds(
+                        log, session, current, fingerprint
+                    )
+                if tip is not None and stored:
+                    manifest = tip
+                    signature = restore_signature(current)
+                    log.append(
+                        session_id,
+                        SessionOp.PRESENT,
+                        seq=tip.seq,
+                        digest=tip.digest,
+                        detail="already stored; upload dropped",
+                    )
+                else:
+                    plan = plan_push(entries, session.key, session.identity, digest=staged.digest)
+                    if not plan.is_full and blobs.any_damaged(current.layers):
+                        # A delta would make this layer as unusable as its base.
+                        reason = "a layer of the chain is damaged: start a new base"
+                        plan = PushPlan(FULL, None, plan.seq, reason)
+                    manifest = Manifest(
+                        key=session.key,
+                        seq=plan.seq,
+                        identity=session.identity,
+                        kind=plan.kind,
+                        parent=plan.parent.digest if plan.parent else None,
+                        digest=staged.digest,
+                        bytes=length,
+                        created_at=session.started_at,
+                        ref=session.ref,
+                        source_sha=session.sha,
+                        run_id=session.run_id,
+                    )
+                    if tip is None or tip.digest != staged.digest:
+                        store.commit_blob(staged)
+                        blobs.trust(staged.digest)
+                    store.put_manifest(manifest)
+                    record_publish(log, session_id, plan, manifest)
+                    signature = publish_signature(plan)
+                    current = plan_restore([*entries, manifest], session.identity)
+                self.state.mark_used(manifest)
+                if fingerprint is not None:
+                    log.record_fingerprint(
+                        session.key, session.identity, restore_signature(current), fingerprint
+                    )
+        if self.state.mirror is not None and not stored:
+            digest = manifest.digest
             try:
                 self.state.mirror.publish(store.blob_path(digest), digest)
             except OSError:
                 # Do not log backend URLs or credentials.
                 print(f"cache-server: mirror publish failed for {digest}", file=sys.stderr)
         self._send(
-            201,
+            200 if stored else 201,
             PublishResponse(
                 kind=manifest.kind,
                 seq=manifest.seq,
                 digest=manifest.digest,
                 bytes=manifest.bytes,
-                signature=publish_signature(plan),
+                signature=signature,
             ),
         )
 
@@ -707,16 +922,11 @@ class Handler(BaseHTTPRequestHandler):
         """Bound the store: the scheduled sweep, on demand.
 
         Defaults to a dry run on purpose -- deletion is an administrative decision
-        and a caller that wants it has to say so. A sweep never blocks a publish.
+        and a caller that wants it has to say so. Restores and publishes wait
+        while one key is swept, never for the whole store.
         """
         req = SweepRequest.from_mapping(self._json_body())
-        reports = sweep_all(
-            self.state.store(),
-            keep=req.keep,
-            max_bytes=req.max_bytes,
-            protect=set(req.protect),
-            dry_run=req.dry_run,
-        )
+        reports = self.state.sweep(req)
         self._send(
             200,
             SweepResponse(
@@ -728,6 +938,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def get_blob(self, match: re.Match[str], _query: QueryParams) -> None:
         digest = match["digest"]
+        if not self._may_read_blob(digest):
+            # The same answer as for an absent blob: what other repositories
+            # hold is not this token's business.
+            raise FileNotFoundError(f"blob {digest} is not in the store")
         path = self.state.store().blob_path(digest)
         mirror = self.state.mirror
         if mirror is not None and not path.exists():
@@ -786,8 +1000,7 @@ class Handler(BaseHTTPRequestHandler):
         session_id = match["id"]
         req = ReplayRequest.from_mapping(self._json_body())
         with self.state.log() as log:
-            if log.get(session_id) is None:
-                raise KeyError(f"no session {session_id}")
+            self._session(log, session_id)
             report = replay(log, self.state.store(), session_id, dry_run=req.dry_run)
         self._send(
             200,
@@ -800,12 +1013,37 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     # -- helpers -----------------------------------------------------------
-    def _open_session(
-        self, log: SessionLog, session_id: str, allow_sealed: bool = False
-    ) -> Session:
+    def _require_scope(self, key: Key) -> None:
+        if not self.grant.permits(key):
+            raise Forbidden("this token does not cover that repository and family")
+
+    def _may_read_blob(self, digest: str) -> bool:
+        """A scoped token reads a blob only if an entry in its scope names it."""
+        if self.grant.access is Access.ADMIN:
+            return True
+        store = self.state.store()
+        return any(
+            manifest.digest == digest
+            for scope in self.grant.scopes
+            for key in store.keys_matching(scope.key_pattern)
+            for manifest in store.entries(key)
+        )
+
+    def _session(self, log: SessionLog, session_id: str) -> Session:
         session = log.get(session_id)
         if session is None:
             raise KeyError(f"no session {session_id}")
+        self._require_scope(session.key)
+        return session
+
+    def _open_session(
+        self, log: SessionLog, session_id: str, allow_sealed: bool = False
+    ) -> Session:
+        """A session this request may append to."""
+        session = self._session(log, session_id)
+        if not self.grant.access.covers(session.access):
+            # Otherwise a reader could seal a release run's session.
+            raise Forbidden(f"this session needs {session.access.to_wire()} access")
         if session.closed and not allow_sealed:
             raise Conflict(
                 f"session {session_id} is {session.status.value}; close is the last word"
@@ -813,9 +1051,161 @@ class Handler(BaseHTTPRequestHandler):
         return session
 
 
+@dataclass(frozen=True)
+class Route:
+    """One operation. `access` has no default: a route without one cannot exist."""
+
+    method: HttpMethod
+    name: RouteName
+    pattern: re.Pattern[str]
+    access: Access
+    handle: Callable[[Handler, re.Match[str], QueryParams], None]
+
+
+_SESSION = r"^/sessions/(?P<id>[0-9a-f]{32})"
+_SHA256 = r"(?P<digest>sha256:[0-9a-f]{64})"
+
+# The whole HTTP surface. READ and PUBLISH are further limited to the token's
+# repositories and families inside the handlers. Layer blobs are ADMIN because
+# nothing on the server says which repository such a blob belongs to.
+ROUTES: tuple[Route, ...] = (
+    Route(
+        HttpMethod.GET,
+        RouteName.HEALTH,
+        re.compile(r"^/health$"),
+        Access.READ,
+        Handler.get_health,
+    ),
+    Route(
+        HttpMethod.POST,
+        RouteName.SESSIONS,
+        re.compile(r"^/sessions$"),
+        Access.READ,
+        Handler.post_sessions,
+    ),
+    Route(
+        HttpMethod.GET,
+        RouteName.SESSIONS,
+        re.compile(r"^/sessions$"),
+        Access.READ,
+        Handler.get_sessions,
+    ),
+    Route(
+        HttpMethod.GET,
+        RouteName.SESSION,
+        re.compile(_SESSION + "$"),
+        Access.READ,
+        Handler.get_session,
+    ),
+    Route(
+        HttpMethod.POST,
+        RouteName.RESTORE,
+        re.compile(_SESSION + "/restore$"),
+        Access.READ,
+        Handler.post_restore,
+    ),
+    Route(
+        HttpMethod.POST,
+        RouteName.PUBLISH,
+        re.compile(_SESSION + "/publish$"),
+        Access.PUBLISH,
+        Handler.post_publish,
+    ),
+    Route(
+        HttpMethod.POST,
+        RouteName.PRESENT,
+        re.compile(_SESSION + "/present$"),
+        Access.READ,
+        Handler.post_present,
+    ),
+    Route(
+        HttpMethod.POST,
+        RouteName.CLOSE,
+        re.compile(_SESSION + "/close$"),
+        Access.READ,
+        Handler.post_close,
+    ),
+    Route(
+        HttpMethod.POST,
+        RouteName.REPLAY,
+        re.compile(_SESSION + "/replay$"),
+        Access.READ,
+        Handler.post_replay,
+    ),
+    Route(
+        HttpMethod.GET,
+        RouteName.BLOB,
+        re.compile(rf"^/blobs/{_SHA256}$"),
+        Access.READ,
+        Handler.get_blob,
+    ),
+    Route(
+        HttpMethod.GET,
+        RouteName.LAYER_BLOB,
+        re.compile(rf"^/layer-blobs/{_SHA256}$"),
+        Access.ADMIN,
+        Handler.get_layer_blob,
+    ),
+    Route(
+        HttpMethod.POST,
+        RouteName.SWEEP,
+        re.compile(r"^/sweep$"),
+        Access.ADMIN,
+        Handler.post_sweep,
+    ),
+)
+
+
+class CacheServer(ThreadingHTTPServer):
+    """Holds the store and the session log for as long as it exists."""
+
+    def __init__(self, host: str, port: int, handler: type[Handler], state: State) -> None:
+        super().__init__((host, port), handler, bind_and_activate=False)
+        self._held = ExitStack()
+        try:
+            self._held.enter_context(hold_store(state.store_root, exclusive=False))
+            state.store().track_use(state.clock())
+            # While this connection is open, no request is the last one to close
+            # the log. The last one writes the whole journal back to disk.
+            self._held.enter_context(state.log())
+        except BaseException:
+            self.server_close()
+            raise
+
+    def server_close(self) -> None:
+        super().server_close()
+        self._held.close()
+
+
 def make_server(state: State, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
+    """Bind and listen. Without authentication only a loopback address is served."""
     handler = type("BoundHandler", (Handler,), {"state": state})
-    return ThreadingHTTPServer((host, port), handler)
+    server = CacheServer(host, port, handler, state)
+    try:
+        server.server_bind()
+        # The bound address, not the requested name: a name can resolve to anything.
+        bound = str(server.server_address[0])
+        if not state.policy.authenticated and not ipaddress.ip_address(bound).is_loopback:
+            raise PolicyError(
+                f"{bound} is not a loopback address: set CACHECTL_TOKEN or --access-policy"
+            )
+        server.server_activate()
+    except BaseException:
+        server.server_close()
+        raise
+    return server
+
+
+def configured_policy(path: Path | None) -> AccessPolicy:
+    """The one source of authentication. Two of them at once is an error."""
+    token = get_env(EnvKey.CACHECTL_TOKEN)
+    if path is None:
+        return single_token_policy(token)
+    if token.strip():
+        raise PolicyError(
+            "CACHECTL_TOKEN gives full access and cannot be used together with --access-policy"
+        )
+    return load_policy(path)
 
 
 def main() -> int:
@@ -827,6 +1217,12 @@ def main() -> int:
     parser.add_argument("--store", default=".cachectl", help="store root (file backend)")
     parser.add_argument(
         "--chunk-config", type=Path, help="private TOML configuration for the optional chunk mirror"
+    )
+    parser.add_argument(
+        "--access-policy",
+        type=Path,
+        help="TOML file that gives each token read, publish or admin access (docs/design.md); "
+        "replaces CACHECTL_TOKEN",
     )
     parser.add_argument("--db", default="sqlite.db", help="session log")
     parser.add_argument("--host", default="127.0.0.1")
@@ -844,20 +1240,34 @@ def main() -> int:
         help="chains to keep per identity when the timer sweeps",
     )
     parser.add_argument(
+        "--sweep-max-idle-days",
+        type=float,
+        default=DEFAULT_MAX_IDLE_S / 86400,
+        help="the timer drops chains not restored or published for this long, the newest "
+        "of an identity too (0 = no limit)",
+    )
+    parser.add_argument(
         "--sweep-dry-run",
         action="store_true",
         help="log what the timer would delete without deleting it",
     )
     args = parser.parse_args()
+    try:
+        policy = configured_policy(args.access_policy)
+    except PolicyError as error:
+        parser.error(str(error))
     mirror = None
     if args.chunk_config is not None:
-        if not AUTH_TOKEN:
-            parser.error("--chunk-config requires CACHECTL_TOKEN")
+        if not policy.authenticated:
+            parser.error("--chunk-config requires CACHECTL_TOKEN or --access-policy")
         from cachelib.mirror import open_mirror
 
         mirror = open_mirror(args.chunk_config)
-    state = State(Path(args.store), Path(args.db), mirror)
-    server = make_server(state, args.host, args.port)
+    state = State(Path(args.store), Path(args.db), mirror, policy)
+    try:
+        server = make_server(state, args.host, args.port)
+    except (PolicyError, StoreInUse) as error:
+        parser.error(str(error))
     scheduler = None
     if args.sweep_interval > 0:
         scheduler = SweepScheduler(
@@ -866,10 +1276,12 @@ def main() -> int:
             keep=args.sweep_keep,
             dry_run=args.sweep_dry_run,
             log=lambda message: print(message, flush=True),
+            max_idle=args.sweep_max_idle_days * 86400 if args.sweep_max_idle_days > 0 else None,
+            guard=state.sweep_guard(),
         ).start()
         print(
             f"cache-server: sweep every {args.sweep_interval}s "
-            f"(keep={args.sweep_keep}, dry_run={args.sweep_dry_run})",
+            f"(keep={args.sweep_keep}, max_idle_days={args.sweep_max_idle_days}, dry_run={args.sweep_dry_run})",
             flush=True,
         )
     host, port = server.server_address[:2]

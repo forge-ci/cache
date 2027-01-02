@@ -25,6 +25,7 @@ import json
 import sys
 import tarfile
 import tempfile
+import time
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -43,7 +44,14 @@ from cachelib import (
 )
 from cachelib.chain import describe
 from cachelib.publish import publish_layer
-from cachelib.retention import SweepPlan, apply_sweep, plan_sweep, sweep_all  # noqa: F401
+from cachelib.retention import (  # noqa: F401
+    DEFAULT_MAX_IDLE_S,
+    SweepPlan,
+    apply_sweep,
+    idle_limit,
+    plan_sweep,
+    sweep_all,
+)
 
 
 class ApplyMode(Enum):
@@ -220,28 +228,51 @@ def parse_size(text: str | None) -> int | None:
 
 
 def command_prune(args: argparse.Namespace) -> int:
-    if args.all_keys:
-        store = store_from(args, None)
+    key = None if args.all_keys else key_from(args)
+    store = store_from(args, key)
+    if not args.apply:
+        return prune(args, store, key)
+    if not isinstance(store, FileStore):
+        raise ManifestError("--apply works on a directory store only")
+    from cachelib.store_lock import StoreInUse, hold_store
+
+    try:
+        # Only a server knows which chains are being restored right now.
+        with hold_store(store.root, exclusive=True):
+            store.track_use(time.time())
+            return prune(args, store, key)
+    except StoreInUse as error:
+        print(f"cachectl: {error}; use POST /sweep on its server", file=sys.stderr)
+        return 2
+
+
+def prune(args: argparse.Namespace, store, key: Key | None) -> int:
+    max_idle = args.max_idle_days * 86400 if args.max_idle_days > 0 else None
+    if not isinstance(store, FileStore):
+        max_idle = None  # A registry does not record uses.
+    protect = {digest.strip() for digest in args.protect.split(",") if digest.strip()}
+    max_bytes = parse_size(args.max_bytes)
+    if key is None:
         reports = sweep_all(
             store,
             keep=args.keep,
-            max_bytes=parse_size(args.max_bytes),
-            protect={d.strip() for d in args.protect.split(",") if d.strip()},
-            dry_run=args.dry_run,
+            max_bytes=max_bytes,
+            protect=protect,
+            dry_run=not args.apply,
+            max_idle=max_idle,
         )
         print(json.dumps([report.to_wire() for report in reports], indent=2))
         return 0
-    key = key_from(args)
-    store = store_from(args, key)
-    protect = {digest.strip() for digest in args.protect.split(",") if digest.strip()}
+    entries = store.entries(key)
     plan = plan_sweep(
-        store.entries(key),
+        entries,
         key,
         keep=args.keep,
-        max_bytes=parse_size(args.max_bytes),
+        max_bytes=max_bytes,
         protect=protect,
+        idle=idle_limit(store, entries, max_idle, time.time()),
     )
-    report = apply_sweep(store, plan, dry_run=args.dry_run)
+    report = apply_sweep(store, plan, dry_run=not args.apply)
     print(json.dumps(report.to_wire(), indent=2))
     return 0
 
@@ -307,9 +338,17 @@ def main() -> int:
                 default=2,
                 help="chains to keep per identity (a chain is a base plus its deltas)",
             )
+            sub.add_argument(
+                "--max-idle-days",
+                type=float,
+                default=DEFAULT_MAX_IDLE_S / 86400,
+                help="drop chains not restored or published for this long, the newest too (0 = off)",
+            )
             sub.add_argument("--max-bytes", default=None, help="e.g. 500MB, 2GiB")
             sub.add_argument("--protect", default="", help="comma-separated digests to keep")
-            sub.add_argument("--dry-run", action="store_true")
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument("--dry-run", action="store_true", help="only report (the default)")
+            mode.add_argument("--apply", action="store_true", help="delete what the plan names")
         if command is CommandName.PULL:
             sub.add_argument("--dest", required=True)
             sub.add_argument(

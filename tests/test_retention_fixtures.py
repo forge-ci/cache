@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 from cachelib.manifest import Key, Manifest
-from cachelib.retention import chains_of, plan_sweep
+from cachelib.retention import IdleLimit, chains_of, plan_sweep
 
 FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "retention.json"
 
@@ -25,8 +25,15 @@ class RetentionFixtureTest(unittest.TestCase):
     def manifests(self, case: dict) -> list[Manifest]:
         return [Manifest.from_mapping(self.key, entry) for entry in case["manifests"]]
 
+    def idle(self, case: dict) -> IdleLimit | None:
+        raw = case.get("idle")
+        if raw is None:
+            return None
+        last_used = {int(seq): seconds for seq, seconds in raw["last_used"].items()}
+        return IdleLimit(raw["now"], raw["max_idle"], last_used)
+
     def test_the_corpus_is_shared_and_does_not_shrink(self):
-        self.assertGreaterEqual(len(self.doc["cases"]), 7)
+        self.assertGreaterEqual(len(self.doc["cases"]), 14)
 
     def test_every_case_matches(self):
         for case in self.doc["cases"]:
@@ -37,6 +44,7 @@ class RetentionFixtureTest(unittest.TestCase):
                     keep=case["keep"],
                     max_bytes=case["max_bytes"],
                     protect=set(case["protect"]),
+                    idle=self.idle(case),
                 )
                 self.assertEqual([m.seq for m in plan.keep], case["expect"]["keep"])
                 self.assertEqual([m.seq for m in plan.evict], case["expect"]["evict"])
@@ -57,6 +65,7 @@ class RetentionFixtureTest(unittest.TestCase):
                     keep=case["keep"],
                     max_bytes=case["max_bytes"],
                     protect=set(case["protect"]),
+                    idle=self.idle(case),
                 )
                 kept = {m.seq for m in plan.keep}
                 evicted = {m.seq for m in plan.evict}

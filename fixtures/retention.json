@@ -449,6 +449,406 @@
         ],
         "evict": []
       }
+    },
+    {
+      "name": "idle for exactly the limit is kept",
+      "why": "The limit is exceeded, not reached.",
+      "manifests": [
+        {
+          "seq": 1,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 100,
+          "created_at": "2026-11-24T00:00:00Z"
+        }
+      ],
+      "keep": 1,
+      "max_bytes": null,
+      "protect": [],
+      "idle": {
+        "now": 1800000000,
+        "max_idle": 604800,
+        "last_used": {
+          "1": 1799395200
+        }
+      },
+      "expect": {
+        "keep": [
+          1
+        ],
+        "evict": []
+      }
+    },
+    {
+      "name": "idle past the limit goes, the newest too",
+      "why": "keep does not save a chain nobody uses.",
+      "manifests": [
+        {
+          "seq": 1,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 100,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 2,
+          "identity": "id-a",
+          "kind": "delta",
+          "parent": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 200,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 3,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+          "bytes": 300,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 4,
+          "identity": "id-a",
+          "kind": "delta",
+          "parent": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000004",
+          "bytes": 400,
+          "created_at": "2026-11-24T00:00:00Z"
+        }
+      ],
+      "keep": 2,
+      "max_bytes": null,
+      "protect": [],
+      "idle": {
+        "now": 1800000000,
+        "max_idle": 604800,
+        "last_used": {
+          "1": 1799222400,
+          "2": 1799222400,
+          "3": 1799395199,
+          "4": 1799395199
+        }
+      },
+      "expect": {
+        "keep": [],
+        "evict": [
+          1,
+          2,
+          3,
+          4
+        ]
+      }
+    },
+    {
+      "name": "one used layer keeps its whole chain",
+      "why": "A restore marks the newest layer; its base is needed with it.",
+      "manifests": [
+        {
+          "seq": 1,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 100,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 2,
+          "identity": "id-a",
+          "kind": "delta",
+          "parent": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 200,
+          "created_at": "2026-11-24T00:00:00Z"
+        }
+      ],
+      "keep": 1,
+      "max_bytes": null,
+      "protect": [],
+      "idle": {
+        "now": 1800000000,
+        "max_idle": 604800,
+        "last_used": {
+          "1": 1797408000,
+          "2": 1799913600
+        }
+      },
+      "expect": {
+        "keep": [
+          1,
+          2
+        ],
+        "evict": []
+      }
+    },
+    {
+      "name": "an expired chain does not use up a place of keep",
+      "why": "The older chain is the newest one still in use.",
+      "manifests": [
+        {
+          "seq": 1,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 100,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 2,
+          "identity": "id-a",
+          "kind": "delta",
+          "parent": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 200,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 3,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+          "bytes": 300,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 4,
+          "identity": "id-a",
+          "kind": "delta",
+          "parent": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000004",
+          "bytes": 400,
+          "created_at": "2026-11-24T00:00:00Z"
+        }
+      ],
+      "keep": 1,
+      "max_bytes": null,
+      "protect": [],
+      "idle": {
+        "now": 1800000000,
+        "max_idle": 604800,
+        "last_used": {
+          "1": 1799913600,
+          "2": 1799913600,
+          "3": 1799308800,
+          "4": 1799308800
+        }
+      },
+      "expect": {
+        "keep": [
+          1,
+          2
+        ],
+        "evict": [
+          3,
+          4
+        ]
+      }
+    },
+    {
+      "name": "a protected chain outlives the limit",
+      "why": "Something is restoring it right now.",
+      "manifests": [
+        {
+          "seq": 1,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 100,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 2,
+          "identity": "id-a",
+          "kind": "delta",
+          "parent": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 200,
+          "created_at": "2026-11-24T00:00:00Z"
+        }
+      ],
+      "keep": 1,
+      "max_bytes": null,
+      "protect": [
+        "sha256:0000000000000000000000000000000000000000000000000000000000000002"
+      ],
+      "idle": {
+        "now": 1800000000,
+        "max_idle": 604800,
+        "last_used": {
+          "1": 1797408000,
+          "2": 1797408000
+        }
+      },
+      "expect": {
+        "keep": [
+          1,
+          2
+        ],
+        "evict": []
+      }
+    },
+    {
+      "name": "an unknown last use keeps the chain",
+      "why": "Unknown must not delete.",
+      "manifests": [
+        {
+          "seq": 1,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 100,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 2,
+          "identity": "id-b",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 200,
+          "created_at": "2026-11-24T00:00:00Z"
+        }
+      ],
+      "keep": 1,
+      "max_bytes": null,
+      "protect": [],
+      "idle": {
+        "now": 1800000000,
+        "max_idle": 604800,
+        "last_used": {
+          "2": 1799308800
+        }
+      },
+      "expect": {
+        "keep": [
+          1
+        ],
+        "evict": [
+          2
+        ]
+      }
+    },
+    {
+      "name": "the limit, keep and the size cap together",
+      "why": "Expired first, then the newest per identity, then the cap.",
+      "manifests": [
+        {
+          "seq": 1,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 100,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 2,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 200,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 3,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+          "bytes": 300,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 4,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000004",
+          "bytes": 400,
+          "created_at": "2026-11-24T00:00:00Z"
+        }
+      ],
+      "keep": 2,
+      "max_bytes": 400,
+      "protect": [],
+      "idle": {
+        "now": 1800000000,
+        "max_idle": 604800,
+        "last_used": {
+          "1": 1799913600,
+          "2": 1799913600,
+          "3": 1799913600,
+          "4": 1799308800
+        }
+      },
+      "expect": {
+        "keep": [
+          3
+        ],
+        "evict": [
+          1,
+          2,
+          4
+        ]
+      }
+    },
+    {
+      "name": "the size cap leaves a protected chain alone",
+      "why": "Something is restoring it right now.",
+      "manifests": [
+        {
+          "seq": 1,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 100,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 2,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 200,
+          "created_at": "2026-11-24T00:00:00Z"
+        },
+        {
+          "seq": 3,
+          "identity": "id-a",
+          "kind": "full",
+          "parent": null,
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+          "bytes": 300,
+          "created_at": "2026-11-24T00:00:00Z"
+        }
+      ],
+      "keep": 3,
+      "max_bytes": 1,
+      "protect": [
+        "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+      ],
+      "expect": {
+        "keep": [
+          1,
+          3
+        ],
+        "evict": [
+          2
+        ]
+      }
     }
   ]
 }

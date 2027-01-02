@@ -4,7 +4,7 @@
 //! by both sides (`tests/test_retention_fixtures.py` is the other half). A case one
 //! implementation answers differently is a bug in one of them.
 
-use cachelib::retention::{chains_of, plan_sweep};
+use cachelib::retention::{chains_of, plan_sweep, plan_sweep_idle, IdleLimit};
 use cachelib::{Key, Manifest, ManifestError};
 use serde_json::Value;
 
@@ -39,6 +39,20 @@ fn manifests_of(key: &Key, case: &Value) -> Vec<Manifest> {
         .collect()
 }
 
+fn idle_of(case: &Value) -> Option<IdleLimit> {
+    let idle = case.get("idle")?;
+    Some(IdleLimit {
+        now: idle["now"].as_u64().expect("now"),
+        max_idle: idle["max_idle"].as_u64().expect("max_idle"),
+        last_used: idle["last_used"]
+            .as_object()
+            .expect("last_used is an object")
+            .iter()
+            .map(|(seq, at)| (seq.parse().expect("seq"), at.as_u64().expect("seconds")))
+            .collect(),
+    })
+}
+
 fn seqs(case: &Value, field: &str) -> Vec<u32> {
     case["expect"][field]
         .as_array()
@@ -53,7 +67,7 @@ fn every_retention_case_matches_the_python_implementation() {
     let doc = corpus();
     let key = key_of(&doc);
     let cases = doc["cases"].as_array().expect("cases is an array");
-    assert!(cases.len() >= 7, "the corpus must not shrink silently");
+    assert!(cases.len() >= 14, "the corpus must not shrink silently");
 
     for case in cases {
         let name = case["name"].as_str().unwrap();
@@ -70,7 +84,8 @@ fn every_retention_case_matches_the_python_implementation() {
             })
             .unwrap_or_default();
 
-        let plan = plan_sweep(&entries, &key, keep, max_bytes, &protect)
+        let idle = idle_of(case);
+        let plan = plan_sweep_idle(&entries, &key, keep, max_bytes, &protect, idle.as_ref())
             .unwrap_or_else(|error: ManifestError| panic!("{name}: {error}"));
         let kept: Vec<u32> = plan.keep.iter().map(|manifest| manifest.seq).collect();
         let evicted: Vec<u32> = plan.evict.iter().map(|manifest| manifest.seq).collect();

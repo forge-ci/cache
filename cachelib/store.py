@@ -23,6 +23,8 @@ import shutil
 import tempfile
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -42,6 +44,18 @@ def digest_of(path: Path) -> str:
 
 class BlobReader(Protocol):
     def read(self, size: int, /) -> bytes: ...
+
+
+# When this store began to record uses, in seconds.
+TRACKING_NAME = ".uses-recorded-since"
+
+
+@dataclass(frozen=True)
+class StagedBlob:
+    """A complete, hashed upload that is not in the store yet."""
+
+    path: Path
+    digest: str
 
 
 class FileStore:
@@ -102,8 +116,58 @@ class FileStore:
 
     _blob = blob_path
 
+    # -- last use ----------------------------------------------------------
+    # The manifest's file time. Publishing sets it, mark_used moves it, and it
+    # survives the loss of the session log. The manifest's content never changes.
+    def _manifest_path(self, manifest: Manifest) -> Path:
+        return self._dir(manifest.key) / f"{manifest.key.tag(manifest.seq)}.json"
+
+    def mark_used(self, manifest: Manifest, seconds: float) -> None:
+        os.utime(self._manifest_path(manifest), (seconds, seconds))
+
+    def last_used(self, manifest: Manifest) -> float | None:
+        """None when it is not known, because nobody has recorded uses here."""
+        since = self._tracking_since()
+        if since is None:
+            return None
+        return max(since, self._manifest_path(manifest).stat().st_mtime)
+
+    def track_use(self, now: float) -> None:
+        """From NOW on uses are recorded; a later call changes nothing.
+
+        The file time of an older entry only says when it was published. Such an
+        entry counts from NOW, or the first sweep after an upgrade would delete
+        entries that are restored every day.
+        """
+        if self._tracking_since() is not None:
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            staging = Path(tmp) / "since"
+            staging.write_text(f"{now}\n")
+            staging.replace(self.root / TRACKING_NAME)
+
+    def _tracking_since(self) -> float | None:
+        try:
+            return float((self.root / TRACKING_NAME).read_text())
+        except (FileNotFoundError, ValueError):
+            return None
+
     def receive_blob(self, source: BlobReader, length: int, expected: str | None = None) -> str:
-        """Stream exactly one body to a private inode. Publish only complete content."""
+        with self.staged_blob(source, length, expected) as staged:
+            self.commit_blob(staged)
+            return staged.digest
+
+    def commit_blob(self, staged: StagedBlob) -> None:
+        # Replaces a blob that is already there: these bytes were just hashed,
+        # and the old ones may have been damaged since.
+        os.replace(staged.path, self.blob_path(staged.digest))
+
+    @contextmanager
+    def staged_blob(
+        self, source: BlobReader, length: int, expected: str | None = None
+    ) -> Iterator[StagedBlob]:
+        """Stream exactly one body to a private inode, dropped unless committed."""
         if length < 0:
             raise ValueError("negative blob length")
         directory = self.root / "blobs" / "sha256"
@@ -123,18 +187,10 @@ class FileStore:
             digest = f"sha256:{sha.hexdigest()}"
             if expected is not None and digest != expected:
                 raise ManifestError(f"layer hashes to {digest}, manifest says {expected}")
-            try:
-                os.link(staged, self.blob_path(digest))
-            except FileExistsError:
-                pass  # Same digest, already committed by another writer.
-            return digest
+            yield StagedBlob(staged, digest)
 
     def put_blob(self, manifest: Manifest, source: str | Path) -> None:
         source = Path(source)
-        if self.blob_path(manifest.digest).exists():
-            if digest_of(source) != manifest.digest:
-                raise ManifestError(f"{source} does not match {manifest.digest}")
-            return
         with source.open("rb") as stream:
             self.receive_blob(stream, os.fstat(stream.fileno()).st_size, manifest.digest)
 
@@ -149,6 +205,16 @@ class FileStore:
             destination.unlink(missing_ok=True)
             raise ManifestError(f"blob {manifest.digest} arrived corrupt")
         return destination
+
+    def keys_matching(self, pattern: str) -> Iterator[Key]:
+        """Keys whose `<owner>/<name>/<family>/<platform>` directory matches a glob.
+
+        Unlike `keys` this does not walk the whole tree, blobs included.
+        """
+        for directory in self.root.glob(pattern):
+            owner, name, family, platform = directory.relative_to(self.root).parts
+            if directory.is_dir():
+                yield Key(f"{owner}/{name}", family, platform)
 
     def keys(self) -> list[Key]:
         """Every key with at least one entry.

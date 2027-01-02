@@ -67,9 +67,18 @@ class RestorePlan:
 
 
 def plan_push(
-    manifests: list[Manifest], key: Key, identity: str, max_delta: int = MAX_DELTA_CHAIN
+    manifests: list[Manifest],
+    key: Key,
+    identity: str,
+    max_delta: int = MAX_DELTA_CHAIN,
+    digest: str | None = None,
 ) -> PushPlan:
-    """Decide the layer a new publish should write for KEY/IDENTITY."""
+    """Decide the layer a new publish should write for KEY/IDENTITY.
+
+    `digest` is the layer about to be written. A chain is walked by digest, so
+    the same digest twice in one chain would make it a cycle, which restores as
+    a miss. Such a layer starts a new base.
+    """
     del key
     if max_delta < 1:
         raise ValueError("max_delta must be at least 1")
@@ -86,6 +95,8 @@ def plan_push(
             seq,
             f"chain for {tip.digest[:19]} is incomplete: a new base is cheaper than an unverifiable delta",
         )
+    if any(layer.digest == digest for layer in chain):
+        return PushPlan(FULL, None, seq, "these bytes are already in the chain: start a new base")
     deltas = sum(1 for layer in chain if layer.kind is DELTA)
     if deltas >= max_delta:
         return PushPlan(

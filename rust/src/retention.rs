@@ -15,9 +15,33 @@
 
 use crate::store::FileStore;
 use crate::{order, Key, Kind, Manifest, ManifestError};
+use std::collections::BTreeMap;
 
 /// Chains kept per identity when a caller does not ask for a specific number.
 pub const DEFAULT_KEEP: usize = 2;
+
+/// Seconds a chain may go without a restore or a publish.
+pub const DEFAULT_MAX_IDLE_SECS: u64 = 7 * 24 * 3600;
+
+/// Chains unused for more than `max_idle` seconds go, the newest too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleLimit {
+    /// Seconds on the same clock as `last_used`.
+    pub now: u64,
+    pub max_idle: u64,
+    /// By sequence. A missing entry counts as used now: unknown must not delete.
+    pub last_used: BTreeMap<u32, u64>,
+}
+
+impl IdleLimit {
+    /// A chain counts as used when any of its layers is.
+    fn expired(&self, chain: &Chain) -> bool {
+        chain.layers.iter().all(|layer| {
+            let last = self.last_used.get(&layer.seq).copied().unwrap_or(self.now);
+            self.now.saturating_sub(last) > self.max_idle
+        })
+    }
+}
 
 /// One full base and the deltas stacked on it, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,8 +181,23 @@ pub fn plan_sweep(
     max_bytes: Option<u64>,
     protect: &[String],
 ) -> Result<SweepPlan, ManifestError> {
+    plan_sweep_idle(entries, key, keep, max_bytes, protect, None)
+}
+
+/// `plan_sweep` with an idle limit, applied before KEEP and MAX_BYTES.
+pub fn plan_sweep_idle(
+    entries: &[Manifest],
+    key: &Key,
+    keep: usize,
+    max_bytes: Option<u64>,
+    protect: &[String],
+    idle: Option<&IdleLimit>,
+) -> Result<SweepPlan, ManifestError> {
     if keep < 1 {
         return Err(ManifestError("keep must be at least 1".to_string()));
+    }
+    if idle.is_some_and(|limit| limit.max_idle == 0) {
+        return Err(ManifestError("the idle limit must be positive".to_string()));
     }
     let ordered = order(entries);
     if ordered.is_empty() {
@@ -191,18 +230,28 @@ pub fn plan_sweep(
     // Surviving chain indices per identity, newest first, so the cap can act on a
     // whole chain rather than on the oldest entries.
     let mut surviving: Vec<Vec<usize>> = Vec::new();
+    let mut pinned_chains: Vec<(usize, usize)> = Vec::new();
 
-    for chains in by_identity.iter() {
-        let newest_first: Vec<usize> = (0..chains.len()).rev().collect();
+    for (identity, chains) in by_identity.iter().enumerate() {
         let mut kept: Vec<usize> = Vec::new();
-        for (position, index) in newest_first.iter().enumerate() {
-            let chain = &chains[*index];
+        // Counts only chains that are not expired: an expired one must not use
+        // up a place of KEEP.
+        let mut position = 0;
+        for (index, chain) in chains.iter().enumerate().rev() {
             let pinned = chain
                 .layers
                 .iter()
                 .any(|layer| protect.iter().any(|digest| digest == &layer.digest));
-            if position < keep || pinned {
-                kept.push(*index);
+            let expired = !pinned && idle.is_some_and(|limit| limit.expired(chain));
+            let within_keep = position < keep;
+            if !expired {
+                position += 1;
+            }
+            if pinned {
+                pinned_chains.push((identity, index));
+            }
+            if !expired && (within_keep || pinned) {
+                kept.push(index);
                 for layer in &chain.layers {
                     if !survived.contains(&layer.seq) {
                         survived.push(layer.seq);
@@ -228,11 +277,16 @@ pub fn plan_sweep(
             .map(|manifest| manifest.bytes)
             .sum();
         while total > cap {
-            // Oldest surviving chain across identities; never the last one.
+            // Oldest surviving chain across identities; never the newest of one,
+            // and never a protected one.
             let mut oldest: Option<(usize, usize)> = None;
             for (identity, indices) in surviving.iter().enumerate() {
-                if indices.len() > 1 {
-                    let candidate = indices[indices.len() - 1];
+                let eligible = indices
+                    .iter()
+                    .skip(1)
+                    .rev()
+                    .find(|index| !pinned_chains.contains(&(identity, **index)));
+                if let Some(&candidate) = eligible {
                     oldest = match oldest {
                         None => Some((identity, candidate)),
                         Some((_, index)) if candidate < index => Some((identity, candidate)),
@@ -243,7 +297,7 @@ pub fn plan_sweep(
             let Some((identity, index)) = oldest else {
                 break;
             };
-            surviving[identity].pop();
+            surviving[identity].retain(|kept| *kept != index);
             for layer in &by_identity[identity][index].layers {
                 survived.retain(|seq| *seq != layer.seq);
                 if !evicted.contains(&layer.seq) {

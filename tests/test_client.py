@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 import cache_server
-from cachelib.client import CacheClient, CacheError
+from cachelib.client import CacheClient, CacheError, Layer
 from cachelib.manifest import LayerKind
 from cachelib.sessions import SessionOp
 
@@ -57,7 +57,7 @@ class ClientTest(unittest.TestCase):
         self.assertTrue(decision.hit)
         self.assertEqual(decision.bytes, len(PAYLOAD))
 
-        restored = Path(self.client.download(decision.layers[0].digest, self.workdir / "layer.bin"))
+        restored = Path(self.client.download(decision.layers[0], self.workdir / "layer.bin"))
         self.assertEqual(restored.read_bytes(), PAYLOAD)
 
     def test_two_publishes_build_a_chain_and_the_restore_names_both(self):
@@ -85,7 +85,9 @@ class ClientTest(unittest.TestCase):
 
     def test_a_missing_blob_is_a_404(self):
         with self.assertRaises(CacheError) as raised:
-            self.client.download("sha256:" + "2" * 64, self.workdir / "nope")
+            self.client.download(
+                Layer(1, "sha256:" + "2" * 64, 1, LayerKind.FULL), self.workdir / "nope"
+            )
         self.assertEqual(raised.exception.status, 404)
 
     def test_replay_and_session_reads_round_trip(self):

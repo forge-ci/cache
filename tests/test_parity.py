@@ -80,9 +80,7 @@ class ParityTest(unittest.TestCase):
         self.assertTrue(decision.hit, decision.reason)
         self.assertEqual([layer.seq for layer in decision.layers], [1])
         # The bytes the CLI stored are the bytes the service hands back.
-        stored = Path(
-            self.client.download(decision.layers[0].digest, self.root / "from-service.bin")
-        )
+        stored = Path(self.client.download(decision.layers[0], self.root / "from-service.bin"))
         self.assertEqual(stored.read_bytes(), self.layer.read_bytes())
 
     def test_a_layer_published_by_the_service_is_listed_and_planned_by_the_cli(self):

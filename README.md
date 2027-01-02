@@ -80,9 +80,8 @@ per-step whether the recorded decision still holds.
 ```python
 with CacheClient("http://127.0.0.1:8787") as cache:
     session = cache.open("obs-rust/obs-studio", "app", "linux-x64", identity)
-    decision = cache.restore(session)          # hit False is a result, not a raise
-    for layer in decision.to_download:
-        cache.download(layer.digest, workdir / f"layer-{layer.seq}")
+    # Every layer verified, or a miss. hit False is a result, not a raise.
+    decision = cache.fetch(session, workdir / "layers")
     cache.publish(session, layer_bytes)
     cache.close(session)
 ```
@@ -91,6 +90,33 @@ The CLI and the service are two front doors onto one store, and
 `tests/test_parity.py` holds them to it: a layer published by `cachectl.py` is
 restored (byte-identical) by the service, a chain published by the service is
 listed and planned by the CLI, and both agree on what an identity miss is.
+
+## Who may read and publish
+
+Whoever can publish to a key decides what later builds unpack, so the server
+separates `read`, `publish` and `admin` access:
+
+    uv run cache_server.py --access-policy /etc/cachectl/policy.toml ...
+
+| Who | Access | Scope |
+|---|---|---|
+| release runs on `main` | `publish` | the repository's release family only |
+| other jobs of our own repositories, including merge queue and same-repository pull requests | at most `read` | the families they need |
+| pull requests from forks | none: no token | |
+| the operator who runs sweeps | `admin` | the whole store |
+
+The policy file maps the SHA-256 of each token to an access level and to the
+repositories and families it covers. `CACHECTL_TOKEN` alone still works as one
+token with full access, but not together with a policy. Without either, the
+server listens on loopback only. Format and rules:
+[docs/design.md](docs/design.md#access-control).
+
+## Skipping an unchanged upload
+
+A publisher can ask whether the cache already holds its dependencies, before it
+packs anything. `publish_if_needed` in `cachelib/client.py` does it with a
+fingerprint of the lockfile, toolchain, target and build settings. Any doubt
+means an upload. See [docs/design.md](docs/design.md#upload-once-reuse-while-in-use).
 
 ## EROFS layer transport
 
@@ -115,14 +141,15 @@ A store that only appends grows forever, so the sweep is a first-class operation
 of both front doors — and it is **dry by default**, because deletion is an
 administrative decision, never something a publish waits on.
 
-    cachectl.py prune --all --keep 1 --dry-run      # the map of the store
-    cachectl.py prune --all --keep 1                # delete what the plan names
+    cachectl.py prune --all --keep 1                # the map of the store
+    cachectl.py prune --all --keep 1 --apply        # delete; refused while a server runs
     curl -s -XPOST localhost:8787/sweep -d '{"keep":1,"dry_run":false}'
 
     # or let the server do it on a timer, next to the store it is bounding
-    uv run cache_server.py --sweep-interval 3600 --sweep-keep 2
+    uv run cache_server.py --sweep-interval 3600 --sweep-keep 2 --sweep-max-idle-days 7
 
-Eviction is **chain-granular**: the newest N chains survive per identity, a
+Eviction is **chain-granular**: a chain that nobody restored or published for 7
+days goes, even the newest. Of the others the newest N survive per identity, a
 protected digest keeps its whole chain, and the size cap drops whole chains
 oldest-first. Dropping a middle entry would orphan its deltas — the failure this
 whole design exists to remove — so a chain bigger than the cap is kept whole.

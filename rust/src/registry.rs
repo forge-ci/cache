@@ -408,7 +408,8 @@ impl OciStore {
         max_delta: usize,
     ) -> Result<Manifest, ManifestError> {
         let entries = self.entries()?;
-        let plan = crate::plan_push(&entries, &self.key, identity, max_delta)?;
+        let digest = crate::store::digest_of(stream)?;
+        let plan = crate::plan_push_layer(&entries, &self.key, identity, max_delta, Some(&digest))?;
         let bytes = fs::metadata(stream)
             .map_err(|error| ManifestError(format!("{}: {error}", stream.display())))?
             .len();
@@ -418,7 +419,7 @@ impl OciStore {
             identity: identity.to_string(),
             kind: plan.kind,
             parent: plan.parent,
-            digest: crate::store::digest_of(stream)?,
+            digest,
             bytes,
             created_at: crate::store::now(),
             git_ref: String::new(),

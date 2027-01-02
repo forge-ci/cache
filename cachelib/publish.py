@@ -38,14 +38,15 @@ def publish_layer(
     if not stream.is_file():
         raise FileNotFoundError(f"{stream} is not a file")
     entries = store.entries(key)
-    plan = plan_push(entries, key, identity)
+    digest = digest_of(stream)
+    plan = plan_push(entries, key, identity, digest=digest)
     manifest = Manifest(
         key=key,
         seq=plan.seq,
         identity=identity,
         kind=plan.kind,
         parent=plan.parent.digest if plan.parent else None,
-        digest=digest_of(stream),
+        digest=digest,
         bytes=stream.stat().st_size,
         created_at=now(),
         ref=ref,

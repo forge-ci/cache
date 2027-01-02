@@ -22,14 +22,18 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import TypedDict
 
+from .access import Access
 from .chain import PushPlan, RestorePlan, plan_push, plan_restore
+from .fingerprint import Fingerprint
 from .manifest import Key, Manifest
 from .store import FileStore
 
@@ -52,6 +56,7 @@ class SessionStatus(Enum):
 class SessionOp(Enum):
     RESTORE = "restore"
     PUBLISH = "publish"
+    PRESENT = "present"
     CLOSE = "close"
     FAIL = "fail"
 
@@ -80,6 +85,7 @@ FAILED = SessionStatus.FAILED
 # replay marks it as not replayable rather than guessing.
 RESTORE = SessionOp.RESTORE
 PUBLISH = SessionOp.PUBLISH
+PRESENT = SessionOp.PRESENT
 CLOSE = SessionOp.CLOSE
 FAIL = SessionOp.FAIL
 
@@ -104,6 +110,8 @@ class ReplayStepWire(TypedDict):
     note: str
 
 
+# In `PRAGMA user_version`. Raise it with every new table.
+SCHEMA_VERSION = 1
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS session (
     id          TEXT PRIMARY KEY,
@@ -116,6 +124,19 @@ CREATE TABLE IF NOT EXISTS session (
     run_id      TEXT NOT NULL DEFAULT '',
     job         TEXT NOT NULL DEFAULT '',
     started_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_access (
+    session_id  TEXT PRIMARY KEY,
+    access      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS fingerprint (
+    repo        TEXT NOT NULL,
+    family      TEXT NOT NULL,
+    platform    TEXT NOT NULL,
+    identity    TEXT NOT NULL,
+    chain       TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY (repo, family, platform, identity, chain, fingerprint)
 );
 CREATE TABLE IF NOT EXISTS event (
     session_id  TEXT NOT NULL,
@@ -133,8 +154,8 @@ CREATE INDEX IF NOT EXISTS event_session ON event (session_id, ordinal);
 """
 
 
-def now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def timestamp(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def restore_signature(plan: RestorePlan) -> str:
@@ -185,6 +206,8 @@ class Session:
     job: str
     started_at: str
     status: SessionStatus
+    # What the token that opened it could do. It limits the session for good.
+    access: Access
 
     @property
     def closed(self) -> bool:
@@ -194,17 +217,33 @@ class Session:
 class SessionLog:
     """`sqlite.db`: sessions and their events, append-only."""
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, clock: Callable[[], float] = time.time) -> None:
         self.path = Path(path)
+        self._clock = clock
         if self.path.parent and str(self.path.parent) not in ("", "."):
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(self.path, isolation_level=None)
+        self._db = sqlite3.connect(
+            self.path, timeout=5, isolation_level=None, check_same_thread=False
+        )
         self._db.row_factory = sqlite3.Row
-        self._db.executescript(SCHEMA)
         self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA busy_timeout=5000")
+        # No disk sync per commit: on a busy disk one can take a second, and a
+        # request makes several. A power loss can cost the last events, which a
+        # history can bear. It cannot damage the file.
+        self._db.execute("PRAGMA synchronous=NORMAL")
+        if self._pragma("user_version") < SCHEMA_VERSION:
+            self._db.executescript(
+                f"BEGIN IMMEDIATE; {SCHEMA}; PRAGMA user_version={SCHEMA_VERSION}; COMMIT;"
+            )
+
+    def _pragma(self, name: str) -> int:
+        row = self._db.execute(f"PRAGMA {name}").fetchone()
+        return int(row[0])
 
     # -- lifecycle ---------------------------------------------------------
+    def sync_level(self) -> int:
+        return self._pragma("synchronous")
+
     def close_connection(self) -> None:
         self._db.close()
 
@@ -223,9 +262,11 @@ class SessionLog:
         sha: str = "",
         run_id: str = "",
         job: str = "",
+        access: Access = Access.READ,
     ) -> Session:
         session_id = uuid.uuid4().hex
-        started = now()
+        started = timestamp(self._clock())
+        self._db.execute("BEGIN IMMEDIATE")
         self._db.execute(
             "INSERT INTO session (id, repo, family, platform, identity, ref, sha, "
             "run_id, job, started_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -242,7 +283,12 @@ class SessionLog:
                 started,
             ),
         )
-        return Session(session_id, key, identity, ref, sha, run_id, job, started, OPEN)
+        self._db.execute(
+            "INSERT INTO session_access (session_id, access) VALUES (?,?)",
+            (session_id, access.to_wire()),
+        )
+        self._db.execute("COMMIT")
+        return Session(session_id, key, identity, ref, sha, run_id, job, started, OPEN, access)
 
     def append(
         self,
@@ -262,7 +308,17 @@ class SessionLog:
         self._db.execute(
             "INSERT INTO event (session_id, ordinal, op, seq, digest, bytes, outcome, "
             "detail, at) VALUES (?,?,?,?,?,?,?,?,?)",
-            (session_id, ordinal, op_wire, seq, digest, size, outcome_wire, detail, now()),
+            (
+                session_id,
+                ordinal,
+                op_wire,
+                seq,
+                digest,
+                size,
+                outcome_wire,
+                detail,
+                timestamp(self._clock()),
+            ),
         )
         return ordinal
 
@@ -275,7 +331,43 @@ class SessionLog:
         op = FAIL if resolved is FAILED else CLOSE
         return self.append(session_id, op, outcome=resolved.value, detail=detail)
 
+    def record_fingerprint(
+        self, key: Key, identity: str, chain: str, fingerprint: Fingerprint
+    ) -> None:
+        """CHAIN (a `restore_signature`) holds the dependencies of FINGERPRINT."""
+        self._db.execute(
+            "INSERT OR IGNORE INTO fingerprint "
+            "(repo, family, platform, identity, chain, fingerprint) VALUES (?,?,?,?,?,?)",
+            (key.repo, key.family, key.platform, identity, chain, fingerprint.digest),
+        )
+
     # -- reads -------------------------------------------------------------
+    def has_fingerprint(
+        self, key: Key, identity: str, chain: str, fingerprint: Fingerprint
+    ) -> bool:
+        row = self._db.execute(
+            "SELECT 1 FROM fingerprint WHERE repo = ? AND family = ? AND platform = ? "
+            "AND identity = ? AND chain = ? AND fingerprint = ?",
+            (key.repo, key.family, key.platform, identity, chain, fingerprint.digest),
+        ).fetchone()
+        return row is not None
+
+    def restoring(self, since: float) -> set[str]:  # pyrighter: edge
+        """Newest layer of each chain restored after SINCE by a session still open."""
+        rows = self._db.execute(
+            "SELECT DISTINCT digest FROM event AS e WHERE op = ? AND outcome = ? AND at >= ? "
+            "AND digest IS NOT NULL AND NOT EXISTS (SELECT 1 FROM event AS seal "
+            "WHERE seal.session_id = e.session_id AND seal.op IN (?, ?))",
+            (
+                RESTORE.value,
+                EventOutcome.OK.value,
+                timestamp(since),
+                CLOSE.value,
+                FAIL.value,
+            ),
+        )
+        return {str(digest) for (digest,) in rows}
+
     def _next_ordinal(self, session_id: str) -> int:
         row = self._db.execute(
             "SELECT COALESCE(MAX(ordinal), 0) AS top FROM event WHERE session_id = ?",
@@ -321,19 +413,40 @@ class SessionLog:
             row["job"],
             row["started_at"],
             self._status(session_id),
+            self._access(session_id),
         )
 
-    def sessions(self, repo: str | None = None, limit: int = 100) -> list[Session]:
+    def sessions(
+        self,
+        repo: str | None = None,
+        limit: int = 100,
+        visible: Callable[[Key], bool] = lambda _key: True,
+    ) -> list[Session]:
+        """The newest sessions, at most `limit` of those that `visible` accepts."""
+        columns = "SELECT id, repo, family, platform FROM session"
+        newest_first = "ORDER BY started_at DESC"
         if repo is None:
-            rows = self._db.execute(
-                "SELECT id FROM session ORDER BY started_at DESC LIMIT ?", (limit,)
-            ).fetchall()
+            rows = self._db.execute(f"{columns} {newest_first}")
         else:
-            rows = self._db.execute(
-                "SELECT id FROM session WHERE repo = ? ORDER BY started_at DESC LIMIT ?",
-                (repo, limit),
-            ).fetchall()
-        return [s for s in (self.get(row["id"]) for row in rows) if s is not None]
+            rows = self._db.execute(f"{columns} WHERE repo = ? {newest_first}", (repo,))
+        found: list[Session] = []
+        for session_id, owner_and_name, family, platform in rows:
+            if len(found) == limit:
+                break
+            if not visible(Key(owner_and_name, family, platform)):
+                continue
+            session = self.get(session_id)
+            if session is not None:
+                found.append(session)
+        return found
+
+    def _access(self, session_id: str) -> Access:
+        row = self._db.execute(
+            "SELECT access FROM session_access WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        # Sessions from before access levels were opened by the single token,
+        # which could do everything, so only such a token may continue them.
+        return Access.ADMIN if row is None else Access.parse(row[0])
 
     def _status(self, session_id: str) -> SessionStatus:
         row = self._db.execute(
@@ -424,7 +537,7 @@ def replay(
                         store.get_blob(layer, Path(tmp) / f"layer-{index}")
                 note = f"recomputed and read {len(plan.layers)} layer(s)"
         elif op is PUBLISH:
-            plan = plan_push(view, session.key, session.identity)
+            plan = plan_push(view, session.key, session.identity, digest=event.digest)
             replayed = publish_signature(plan)
             note = "recomputed" if dry_run else "recomputed (publish not re-executed)"
             published = by_seq.get(event.seq or -1)
@@ -476,6 +589,7 @@ __all__ = [
     "FAIL",
     "FAILED",
     "OPEN",
+    "PRESENT",
     "PUBLISH",
     "RESTORE",
     "EventOutcome",
@@ -493,4 +607,5 @@ __all__ = [
     "record_restore",
     "replay",
     "restore_signature",
+    "timestamp",
 ]

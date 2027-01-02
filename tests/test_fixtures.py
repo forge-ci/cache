@@ -36,7 +36,7 @@ class CorpusTest(unittest.TestCase):
         self.key = key_of(self.doc)
 
     def test_the_corpus_is_shared_and_does_not_shrink_silently(self):
-        self.assertGreaterEqual(len(self.doc["cases"]), 7)
+        self.assertGreaterEqual(len(self.doc["cases"]), 11)
         self.assertEqual(self.doc["max_delta_chain"], MAX_DELTA_CHAIN)
         # The Rust test reads this same file, from the same path.
         self.assertEqual(self.doc["key"]["repo"], "obs-rust/obs-studio")
@@ -48,7 +48,7 @@ class CorpusTest(unittest.TestCase):
             if not push:
                 continue
             with self.subTest(case=case["name"]):
-                plan = plan_push(manifests, self.key, push["identity"])
+                plan = plan_push(manifests, self.key, push["identity"], digest=push.get("digest"))
                 expect = push["expect"]
                 self.assertEqual(plan.kind.value, expect["kind"])
                 self.assertEqual(plan.seq, expect["seq"])

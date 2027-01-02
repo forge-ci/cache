@@ -324,8 +324,11 @@ pub fn chain_of(manifests: &[Manifest], tip: &Manifest) -> Vec<Manifest> {
             .last()
             .and_then(|manifest| manifest.parent.clone())
             .unwrap_or_default();
+        // The newest entry with that digest: an older one may belong to a chain
+        // that was given up when its bytes were published again as a base.
         let parent = ordered
             .iter()
+            .rev()
             .find(|manifest| manifest.digest == parent_digest);
         match parent {
             Some(parent) if !seen.contains(&parent.digest) => {
@@ -355,9 +358,22 @@ impl PushPlan {
 
 pub fn plan_push(
     manifests: &[Manifest],
+    key: &Key,
+    identity: &str,
+    max_delta: usize,
+) -> Result<PushPlan, ManifestError> {
+    plan_push_layer(manifests, key, identity, max_delta, None)
+}
+
+/// `plan_push` for a layer whose bytes are known. A chain is walked by digest, so
+/// the same digest twice in one chain would make it a cycle, which restores as a
+/// miss. Such a layer starts a new base.
+pub fn plan_push_layer(
+    manifests: &[Manifest],
     _key: &Key,
     identity: &str,
     max_delta: usize,
+    digest: Option<&str>,
 ) -> Result<PushPlan, ManifestError> {
     if max_delta < 1 {
         return Err(ManifestError("max_delta must be at least 1".to_string()));
@@ -384,6 +400,15 @@ pub fn plan_push(
                 "chain for {} is incomplete: a new base is cheaper than an unverifiable delta",
                 &tip.digest[..tip.digest.len().min(19)]
             ),
+        ));
+    }
+    if chain
+        .iter()
+        .any(|layer| Some(layer.digest.as_str()) == digest)
+    {
+        return Ok(full(
+            seq,
+            "these bytes are already in the chain: start a new base".to_string(),
         ));
     }
     let deltas = chain.iter().filter(|m| m.kind == Kind::Delta).count();

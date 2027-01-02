@@ -14,15 +14,16 @@ keeps its existing live streaming and R2 multipart path.
 ## Operating contract
 
 Use one Linux service process per dedicated origin prefix and local chunk
-directory. Keep all users of that service in one trust domain. The bearer
-token permits access to the whole store. Restrict origin writes to this
+directory. Keep all users of that service in one trust domain. `CACHECTL_TOKEN`
+permits access to the whole store; an [access policy](design.md#access-control)
+limits each token to its repositories and families. Restrict origin writes to this
 service, keep both roots private and use TLS at ingress. Do not expose
 the backend directly to untrusted workflows. Use a fresh prefix when
 changing signing keys or trust domains. Never share a prefix between fleets.
 
 For an authorized test bucket, install boto3 in the server environment,
 configure the usual SDK credentials and set AWS_DEFAULT_REGION to the B2
-bucket region or auto for R2. Supply CACHECTL_TOKEN separately. Generate a
+bucket region or auto for R2. Supply CACHECTL_TOKEN or --access-policy separately. Generate a
 private 32-byte random HMAC key and store its hexadecimal encoding in a
 mode 0600 TOML file outside the checkout. Example configuration follows.
 
