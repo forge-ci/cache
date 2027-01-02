@@ -311,11 +311,12 @@ requests are not checked, and the server listens on a loopback address only.
   version do not take it. Use `POST /sweep` there.
 
 **An upload is skipped when the dependencies did not change.** The publisher
-computes a `Fingerprint` from the lockfile, the toolchain, the target and the
+computes a `Fingerprint` from the locked dependencies, the toolchain, the target and the
 build settings, and asks `POST /sessions/{id}/present` before it packs anything:
 
 ```python
-inputs = DependencyInputs(lockfile, toolchain, target, (Setting("profile", "release"),))
+inputs = DependencyInputs(
+    cargo_dependencies(lockfile), toolchain, target, (Setting("profile", "release"),))
 cache.publish_if_needed(session, Fingerprint.of(inputs), pack)
 ```
 

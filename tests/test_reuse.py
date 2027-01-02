@@ -40,9 +40,9 @@ class FakeClock:
         self.seconds += seconds
 
 
-def inputs(lockfile: bytes = b"serde 1.0.0", toolchain: str = "1.100.0") -> DependencyInputs:
+def inputs(dependencies: bytes = b"serde 1.0.0", toolchain: str = "1.100.0") -> DependencyInputs:
     return DependencyInputs(
-        lockfile=lockfile,
+        dependencies=dependencies,
         toolchain=toolchain,
         target="x86_64-unknown-linux-gnu",
         settings=(Setting("profile", "release"), Setting("features", "default")),
@@ -50,7 +50,7 @@ def inputs(lockfile: bytes = b"serde 1.0.0", toolchain: str = "1.100.0") -> Depe
 
 
 FP = Fingerprint.of(inputs())
-CHANGED = Fingerprint.of(inputs(lockfile=b"serde 1.0.1"))
+CHANGED = Fingerprint.of(inputs(dependencies=b"serde 1.0.1"))
 
 
 class ReuseServerTest(unittest.TestCase):
@@ -258,21 +258,23 @@ class FingerprintTest(unittest.TestCase):
     def test_every_input_changes_it_and_the_order_of_settings_does_not(self):
         base = inputs()
         variants = [
-            inputs(lockfile=b"other"),
+            inputs(dependencies=b"other"),
             inputs(toolchain="1.101.0"),
-            DependencyInputs(base.lockfile, base.toolchain, "aarch64-apple-darwin", base.settings),
-            DependencyInputs(base.lockfile, base.toolchain, base.target, base.settings[:1]),
+            DependencyInputs(
+                base.dependencies, base.toolchain, "aarch64-apple-darwin", base.settings
+            ),
+            DependencyInputs(base.dependencies, base.toolchain, base.target, base.settings[:1]),
         ]
         digests = {Fingerprint.of(value).digest for value in (base, *variants)}
         self.assertEqual(len(digests), len(variants) + 1)
         reordered = DependencyInputs(
-            base.lockfile, base.toolchain, base.target, tuple(reversed(base.settings))
+            base.dependencies, base.toolchain, base.target, tuple(reversed(base.settings))
         )
         self.assertEqual(Fingerprint.of(reordered), FP)
 
     def test_incomplete_inputs_and_malformed_digests_are_refused(self):
         with self.assertRaises(ValueError):
-            inputs(lockfile=b"")
+            inputs(dependencies=b"")
         with self.assertRaises(ValueError):
             inputs(toolchain=" ")
         with self.assertRaises(ValueError):
