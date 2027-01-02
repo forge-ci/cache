@@ -11,13 +11,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "52 7 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -154,7 +156,9 @@ jobs:
 
       # The embedded crate must be able to restore from the same registry the
       # Python side publishes to, or "two deployments of one model" is a slogan.
+      # Compiles the product, so nightly and manual runs only (GEN-047).
       - name: Rust registry round trip 🦀
+        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
         env:
           CACHECTL_TEST_REGISTRY: 127.0.0.1:5000
           CACHECTL_TEST_REGISTRY_SCHEME: http
